@@ -19,7 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from app.bank import BANK_DIR, DOMAINS, MOCKS_FILE, QUOTA_50, is_v1, load_bank  # noqa: E402
+from app.bank import BANK_DIR, DOMAINS, MOCKS_FILE, QUOTA_50, is_active, is_v1, load_bank  # noqa: E402
 
 N_MOCKS = 6
 FIRST_V2_MOCK = 7  # Simulados 1-6 are v1 and are never rebuilt: old attempts point at them
@@ -55,8 +55,8 @@ def check() -> None:
     print(f"correct option >25% longer than every distractor: {len(much)}")
     for q in much:
         print("   ", q["id"])
-    v2 = [q for q in qs if not is_v1(q)]
-    print(f"v2 (active): {len(v2)}  " + "  ".join(
+    v2 = [q for q in qs if is_active(q)]
+    print(f"active: {len(v2)} (v2 retired for depth: {sum(bool(q.get('retired')) for q in qs)})  " + "  ".join(
         f"{d} {sum(q['domain'] == d for q in v2)}/{QUOTA_50[d] * N_MOCKS}" for d in DOMAINS))
     pos = collections.Counter(a for q in qs for a in q["answer"])
     print("answer positions:", dict(sorted(pos.items())))
@@ -105,16 +105,19 @@ def shuffle() -> None:
 def mocks() -> None:
     """Deal each domain's questions round-robin over the mocks, sorted by topic, so every mock
     gets the same domain split, a spread of topics and a similar number of select-two items."""
-    bank = {qid: q for qid, q in load_bank().items() if not is_v1(q)}
+    bank = {qid: q for qid, q in load_bank().items() if is_active(q)}
     rng = random.Random("mocks-v2")
     decks: list[list[str]] = [[] for _ in range(N_MOCKS)]
     multi_count = [0] * N_MOCKS
     for d, quota in QUOTA_50.items():
-        pool = sorted((q for q in bank.values() if q["domain"] == d), key=lambda q: (q["type"], q["topic"], q["id"]))
+        pool = sorted((q for q in bank.values() if q["domain"] == d), key=lambda q: q["id"])
         if len(pool) < quota * N_MOCKS:
             raise SystemExit(f"{d}: {len(pool)} questions, need {quota * N_MOCKS}")
+        # More questions than the mocks need: a seeded random pick, so no topic (or the select-two items,
+        # which sort first) is cut just for its place in the sort order. The rest stay in random mocks and drills.
+        pool = sorted(rng.sample(pool, quota * N_MOCKS), key=lambda q: (q["type"], q["topic"], q["id"]))
         taken = [0] * N_MOCKS
-        for i, q in enumerate(pool[: quota * N_MOCKS]):
+        for i, q in enumerate(pool):
             open_decks = [m for m in range(N_MOCKS) if taken[m] < quota]
             if q["type"] == "multi":  # select-two items go to the mock that has fewest so far
                 m = min(open_decks, key=lambda m: (multi_count[m], taken[m]))

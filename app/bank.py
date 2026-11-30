@@ -122,6 +122,14 @@ def is_v1(q: dict) -> bool:
     return int(q["id"].rsplit("-", 1)[1]) < V2_FIRST_ID
 
 
+# Single questions can also be retired with a "retired" field (the reason). On 30 Nov 2026 the v2 questions
+# that went deeper than the NCA-GENL (inference internals, configs, product trivia, calculations) were retired
+# this way: test-takers report "which tool, and why" questions, not internals. Like v1, they stay loaded forever.
+def is_active(q: dict) -> bool:
+    """Questions new exams (random, drills, Simulados 7-12) and "As que erraste" can draw on."""
+    return not is_v1(q) and not q.get("retired")
+
+
 # "As que erraste": up to 50 questions at the real exam's pace (72 s each).
 REVIEW_MAX = 50
 REVIEW_S_PER_Q = 72
@@ -160,6 +168,8 @@ def validate(q: dict, where: str) -> None:
         raise BankError(f"{where}: duplicate options")
     if any(not 0 <= a < n for a in q["answer"]) or len(set(q["answer"])) != len(q["answer"]):
         raise BankError(f"{where}: bad answer indices")
+    if "retired" in q and not (isinstance(q["retired"], str) and q["retired"]):
+        raise BankError(f"{where}: retired must say why")
     src = q["source"]
     if not (isinstance(src, dict) and src.get("url", "").startswith("http") and src.get("title")):
         raise BankError(f"{where}: source needs title and url")
@@ -189,10 +199,10 @@ def load_mocks(bank: dict[str, dict]) -> list[dict]:
 
 
 def by_domain(bank: dict[str, dict]) -> dict[str, list[str]]:
-    """Active (v2) question ids per domain: the only pool new random mocks and drills draw from."""
+    """Active question ids per domain: the only pool new random mocks and drills draw from."""
     groups: dict[str, list[str]] = {d: [] for d in DOMAINS}
     for qid, q in bank.items():
-        if not is_v1(q):
+        if is_active(q):
             groups[q["domain"]].append(qid)
     return groups
 
@@ -202,6 +212,17 @@ def random_exam(bank: dict[str, dict], rng: random.Random) -> list[str]:
     ids: list[str] = []
     for d, n in QUOTA_50.items():
         ids += rng.sample(groups[d], min(n, len(groups[d])))
+    rng.shuffle(ids)
+    return ids
+
+
+def unseen_exam(bank: dict[str, dict], seen: set[str], rng: random.Random) -> list[str]:
+    """"Só perguntas novas": the random mock's domain split, drawn only from active questions this student
+    has never had in an attempt. A domain with too few unseen questions gives what it has."""
+    ids: list[str] = []
+    for d, n in QUOTA_50.items():
+        pool = [q for q in by_domain(bank)[d] if q not in seen]
+        ids += rng.sample(pool, min(n, len(pool)))
     rng.shuffle(ids)
     return ids
 
@@ -223,6 +244,8 @@ def exam_catalog(bank: dict[str, dict], mocks: list[dict]) -> list[dict]:
                   "minutes": REVIEW_MAX * REVIEW_S_PER_Q // 60})
     exams.append({"id": "aleatorio", "title": "Simulado aleatório", "kind": "random", "n": sum(QUOTA_50.values()),
                   "minutes": EXAM_MINUTES})
+    exams.append({"id": "inedito", "title": "Simulado aleatório · só perguntas novas", "kind": "unseen",
+                  "n": sum(QUOTA_50.values()), "minutes": EXAM_MINUTES})
     counts = {d: len(v) for d, v in by_domain(bank).items()}
     for d, (name, _) in DOMAINS.items():
         exams.append({"id": f"treino-{d}", "title": f"Treino · {name}", "kind": "drill", "domain": d,

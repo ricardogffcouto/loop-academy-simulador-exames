@@ -12,8 +12,9 @@ perguntas cada aluno errou.
 
 | Exame | Perguntas | Tempo | Para quê |
 |---|---|---|---|
-| Simulado 7 a 12 | 50 | 60 min | Banco v2 (30 nov). Fixos e disjuntos: cada pergunta v2 aparece em exatamente um. Todos os alunos fazem as mesmas perguntas, por isso dá para comparar. |
-| Simulado aleatório | 50 | 60 min | Sorteado do banco v2 com a distribuição do exame, para repetir. |
+| Simulado 7 a 12 | 50 | 60 min | Banco v2 (refeitos a 30 nov, depois da retirada por profundidade, ver abaixo). Fixos e disjuntos. Todos os alunos fazem as mesmas perguntas, por isso dá para comparar. |
+| Simulado aleatório | 50 | 60 min | Sorteado das perguntas ativas com a distribuição do exame, para repetir. |
+| Simulado aleatório · só perguntas novas | até 50 | 72 s/pergunta | Como o aleatório, mas só com perguntas que nunca saíram a este nome, em nenhuma tentativa. Um domínio sem perguntas novas suficientes dá as que tem. Conta para o "Pronto" do formador. |
 | Treino por domínio | 20 | 24 min | Atacar um domínio fraco (só banco v2). |
 | As que erraste | até 50 | 72 s/pergunta | As perguntas que o aluno (pelo nome) errou da última vez que as viu, em qualquer simulado. Acertar tira-a da lista. |
 | Simulados antigos: 1 a 6 e Lacunas | 50 | 60 min | Banco v1, retirado a 30 nov porque a turma já o tinha decorado. Continuam a abrir, numa secção à parte, e todas as tentativas antigas continuam revisáveis. Lacunas: | Temático (25 nov): os temas onde a turma mais falhou (GPU, stack NVIDIA, "select two"). 27 perguntas novas (`data/bank/lacunas-1.json`) + 23 do banco que ninguém tinha visto. Marcado `"themed": true` em `mocks.json`: não segue os pesos do exame, e o `mocks` não lhe toca. |
@@ -21,6 +22,13 @@ perguntas cada aluno errou.
 Cada simulado segue os pesos oficiais: Core ML & AI 15 · Software Development 12 · Experimentation 11 ·
 Data Analysis 7 · Trustworthy AI 5. Cerca de 22% das perguntas são "select two", como no exame real (os
 candidatos estimam ~25%). A correção é tudo-ou-nada: uma "select two" só conta com as duas opções certas.
+
+**Passar do tempo.** Aos 0:00 o exame não fecha. O browser congela as respostas que o aluno tem nesse momento
+(`POST /api/attempts/{id}/time-up`, guardadas em `in_time_answers`), avisa-o e deixa-o continuar com o cronómetro
+a contar `+m:ss`. A nota conta só essas respostas: tudo o que é respondido ou mudado depois conta como errado. A revisão
+diz, pergunta a pergunta, se a resposta fora do tempo estava certa, e "As que erraste" usa as respostas finais (uma
+pergunta acertada fora do tempo sai da lista). Se a chamada aos 0:00 falhar, o submit leva a cópia do browser.
+Tentativas antigas (sem `in_time_answers`) contam exatamente como antes.
 
 A NVIDIA não publica a nota mínima (circula ~70%, sem confirmação). Por isso a meta da turma é **80% em
 dois simulados seguidos** antes de marcar o exame. A página "Alunos" do formador marca quem já lá chegou.
@@ -39,6 +47,26 @@ Por isso há duas versões do banco, nos mesmos ficheiros:
   ângulo, por isso decorar a v1 não ajuda. `bank_tools.py similar` bloqueia as que se parecem com uma da v1.
 
 A fronteira é `V2_FIRST_ID` em `app/bank.py`. Para retirar a v2 um dia, faz-se o mesmo: um banco v3 com ids novos.
+
+### Retirada por profundidade (30 nov 2026)
+
+Os relatos de quem fez o exame (e as amostras de bancos públicos) dizem que o NCA-GENL pergunta "que ferramenta, e
+porquê" sobre a stack NVIDIA e a inferência, não detalhes internos. A v2 ia mais fundo: ~20% das perguntas eram sobre
+inferência e stack NVIDIA, com cálculos de KV cache, SmoothQuant, NVFP4, Medusa, chunked prefill, FSDP, configs do
+Triton e comandos de produtos. Isso estava a fazer a turma estudar o que não sai.
+
+- **47 perguntas retiradas** com o campo `"retired"` (o motivo), lista em `docs/retire-deep-2026-11-30.json`: 42 de
+  Software Development e 5 de RAPIDS de nicho. Como a v1, nunca se apagam: ficam para as revisões antigas, mas não
+  entram em exames novos nem em "As que erraste" (`is_active` em `app/bank.py`).
+- **98 perguntas novas** (`v2-sw-b`, `v2-core-c`, `v2-exp-b`, `v2-da-b`) no que os candidatos dizem que sai e a v2
+  tinha pouco: NLP clássico (stemming/lematização, TF-IDF, n-grams, NER/POS, word2vec/GloVe/fastText), spaCy, NumPy,
+  Keras, scikit-learn, Hugging Face, GLUE/SuperGLUE, W&B, RLHF e anotação, gráficos e estatística, e a stack NVIDIA ao
+  nível "que ferramenta para quê". Mesmas regras da v2: chave revista uma a uma, viés de comprimento corrigido
+  (a certa é a mais longa em 5 de 80 singles; em nenhuma "select two" as duas certas são as duas mais longas),
+  `similar` sem parecenças com a v1 a não ser com resposta diferente, fontes testadas.
+- Os Simulados 7–12 foram refeitos (ninguém os tinha começado). O `mocks` agora escolhe ao acaso, com semente, quando
+  um domínio tem mais perguntas do que os simulados precisam, para nenhum tópico ficar de fora só pela ordem alfabética.
+- Replay das 57 tentativas da cópia de segurança com o código antigo e o novo: notas, respostas e "late" iguais.
 O estado do banco antes da v2 está no tag git `bank-v1`.
 
 **Opções baralhadas em cada tentativa.** Cada tentativa guarda a sua ordem das opções (`option_orders`), e as respostas
@@ -48,7 +76,7 @@ guardada) mostram-se exatamente como antes.
 **"Já vistas".** A página do formador mostra, por tentativa, a % de perguntas que o aluno já tinha respondido antes.
 "Pronto" só conta simulados com até 20% de perguntas já vistas.
 
-627 perguntas originais em `data/bank/*.json`: 327 da v1 (retirada, ver abaixo) e 300 da v2, que alimenta os exames novos. A v1 foi escrita a partir dos objetivos oficiais e das leituras
+725 perguntas originais em `data/bank/*.json`: 327 da v1 (retirada, ver abaixo) e 398 da v2, das quais 351 ativas alimentam os exames novos. A v1 foi escrita a partir dos objetivos oficiais e das leituras
 recomendadas na página da certificação (nov. 2026). Não são perguntas do exame real: essas não se podem
 publicar, e os sites de "dumps" violam as regras da NVIDIA.
 
@@ -154,7 +182,7 @@ fly secrets set SIM_ADMIN_TOKEN=...      # token da página do formador
 
 FastAPI (`app/main.py`) + SQLite + HTML/JS sem build (`static/`). As respostas certas nunca vão para o
 browser durante o exame: só chegam na revisão, depois de submeter. As respostas em curso ficam no
-`localStorage`, por isso recarregar a página não perde nada. O cronómetro usa a hora do servidor e
-submete sozinho quando chega a 0:00.
+`localStorage`, por isso recarregar a página não perde nada. O cronómetro usa a hora do servidor; aos 0:00
+congela as respostas para a nota e deixa o aluno continuar (ver "Passar do tempo").
 
 O histórico do Dia 2 (versão brownfield que a turma construiu) está nos ramos `checkpoint`, `grupo*` e `G3-*`.

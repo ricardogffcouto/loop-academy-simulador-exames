@@ -1,3 +1,4 @@
+import json
 import importlib
 
 import pytest
@@ -215,3 +216,80 @@ def test_old_database_gets_the_new_column_without_losing_rows(tmp_path, monkeypa
     importlib.reload(app.main)
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT count(*), max(option_orders IS NULL) FROM attempts").fetchone() == (1, 1)
+
+
+def test_retired_questions_leave_new_exams_and_erradas_but_still_review(client):
+    import app.main
+    from app.bank import is_active
+    retired = [q for q in app.main.BANK.values() if q.get("retired")]
+    assert retired, "the 30 Nov depth retirement is in the bank"
+    for exam_id in ["aleatorio", "treino-sw", "treino-da"]:
+        a = client.post("/api/attempts", json={"name": "Rui", "exam_id": exam_id}).json()
+        assert all(is_active(app.main.BANK[q["id"]]) for q in a["questions"])
+    for m in app.main.MOCKS:
+        if m["id"] in {f"mock-{i}" for i in range(7, 13)}:
+            assert all(is_active(app.main.BANK[q]) for q in m["question_ids"])
+    # an old attempt that had a retired question still reviews it, but "As que erraste" drops it
+    qid = retired[0]["id"]
+    with app.main.db() as conn:
+        conn.execute("INSERT INTO attempts (id, name, name_key, exam_id, exam_title, question_ids, time_limit_s,"
+                     " started_at, submitted_at, answers, total) VALUES ('old', 'Rui', 'rui', 'aleatorio', 'x', ?, 60,"
+                     " 0, 10, '{}', 1)", (json.dumps([qid]),))
+    assert [q["id"] for q in client.get("/api/attempts/old").json()["review"]["questions"]] == [qid]
+    assert qid not in app.main.failed_questions("rui")
+
+
+def test_overtime_grades_only_the_answers_given_in_time(client):
+    import app.main
+    a = client.post("/api/attempts", json={"name": "Inês", "exam_id": "mock-7"}).json()
+    q0, q1, q2 = a["questions"][:3]
+    # too early: the snapshot is refused
+    assert client.post(f"/api/attempts/{a['attempt_id']}/time-up", json={"answers": {}}).status_code == 409
+    with app.main.db() as conn:  # an hour passes
+        conn.execute("UPDATE attempts SET started_at = started_at - 3700 WHERE id = ?", (a["attempt_id"],))
+    in_time = {q0["id"]: shown(q0)}
+    assert client.post(f"/api/attempts/{a['attempt_id']}/time-up", json={"answers": in_time}).json() == {"ok": True}
+    # after 0:00 the student answers q1 right and changes nothing else
+    final = {q0["id"]: shown(q0), q1["id"]: shown(q1)}
+    rv = client.post(f"/api/attempts/{a['attempt_id']}/submit", json={"answers": final}).json()
+    by = {q["id"]: q for q in rv["questions"]}
+    assert rv["correct"] == 1 and rv["overtime"] and rv["overtime_n"] == 1 and rv["overtime_right"] == 1
+    assert by[q0["id"]]["correct"] and not by[q0["id"]]["overtime"]
+    assert not by[q1["id"]]["correct"] and by[q1["id"]]["overtime"] and by[q1["id"]]["correct_after"]
+    assert not by[q2["id"]]["overtime"] and not rv["late"]
+    # the late right answer still counts as known for "As que erraste"
+    assert q1["id"] not in app.main.failed_questions("inês")
+
+
+def test_overtime_falls_back_to_the_browser_snapshot(client):
+    import app.main
+    a = client.post("/api/attempts", json={"name": "Inês", "exam_id": "mock-8"}).json()
+    q0 = a["questions"][0]
+    with app.main.db() as conn:
+        conn.execute("UPDATE attempts SET started_at = started_at - 3700 WHERE id = ?", (a["attempt_id"],))
+    rv = client.post(f"/api/attempts/{a['attempt_id']}/submit",
+                     json={"answers": {q0["id"]: shown(q0)}, "in_time": {}}).json()
+    assert rv["correct"] == 0 and rv["overtime_n"] == 1
+
+
+def test_unseen_mock_never_repeats_a_question(client):
+    import app.main
+    first = client.post("/api/attempts", json={"name": "Tiago", "exam_id": "inedito"}).json()
+    ids = {q["id"] for q in first["questions"]}
+    assert len(ids) == 50 and first["time_limit_s"] == 3600
+    counts = {}
+    for q in first["questions"]:
+        counts[q["domain"]] = counts.get(q["domain"], 0) + 1
+    assert counts == QUOTA_50
+    seen = set(ids)
+    for _ in range(8):  # keep going until the bank runs dry: never a repeat
+        r = client.post("/api/attempts", json={"name": "tiago", "exam_id": "inedito"})
+        if r.status_code == 409:
+            break
+        new = {q["id"] for q in r.json()["questions"]}
+        assert not new & seen
+        seen |= new
+    else:
+        raise AssertionError("the unseen pool should run out")
+    assert client.get("/api/ineditas", params={"name": "Tiago"}).json() == {"n": 0, "left": 0}
+    assert client.get("/api/ineditas", params={"name": "Outra"}).json()["n"] == 50

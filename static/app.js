@@ -49,7 +49,7 @@ async function home() {
     </button>`;
   const mocks = exams.filter((e) => e.kind === "mock");
   const oldMocks = exams.filter((e) => e.kind === "mock-v1");
-  const others = exams.filter((e) => e.kind === "random");
+  const others = exams.filter((e) => e.kind === "random" || e.kind === "unseen");
   const reviews = exams.filter((e) => e.kind === "review");
   const drills = exams.filter((e) => e.kind === "drill");
   view.innerHTML = `
@@ -68,6 +68,8 @@ async function home() {
     <p class="small muted">Cada simulado tem perguntas diferentes, distribuídas como no exame:
       ${bank.domains.map((d) => `${esc(d.name)} ${Math.round(d.weight * 100)}%`).join(" · ")}.</p>
     <div class="grid">${mocks.map(card).join("")}${others.map(card).join("")}</div>
+    <p class="small muted">"Só perguntas novas" sorteia só perguntas que nunca te saíram (com o teu nome), em nenhum simulado.
+      É a melhor forma de medir se estás pronto, e não se decoraste as respostas.</p>
     <h2>As que erraste</h2>
     <p class="small muted">Só as perguntas que erraste da última vez que as viste, em todos os simulados feitos com o teu nome.
       Quando acertas uma, sai da lista. Até ${REVIEW_MAX} perguntas, ${REVIEW_S_PER_Q} segundos cada (o ritmo do exame).</p>
@@ -94,9 +96,10 @@ async function home() {
     store.set("sim_name", input.value.trim());
     setWho();
     clearTimeout(debounce);
-    debounce = setTimeout(() => refreshErradas(input.value.trim()), 400);
+    debounce = setTimeout(() => { refreshErradas(input.value.trim()); refreshIneditas(input.value.trim()); }, 400);
   });
   refreshErradas(name);
+  refreshIneditas(name);
   view.querySelectorAll("[data-exam]").forEach((b) => b.addEventListener("click", () => startExam(b.dataset.exam)));
 }
 
@@ -111,6 +114,16 @@ async function refreshErradas(name) {
     const { n } = await api(`/api/erradas?name=${encodeURIComponent(name)}`);
     meta.textContent = n ? `${reviewSize(n)} perguntas · ${reviewMinutes(n)} min${n > REVIEW_MAX ? ` · ${n} erradas no total` : ""}`
       : "Nenhuma errada por agora";
+  } catch { meta.textContent = ""; }
+}
+
+async function refreshIneditas(name) {
+  const meta = document.querySelector('[data-exam="inedito"] .meta');
+  if (!meta) return;
+  if (name.length < 2) { meta.textContent = "Escreve o teu nome para ver quantas tens por ver"; return; }
+  try {
+    const { n, left } = await api(`/api/ineditas?name=${encodeURIComponent(name)}`);
+    meta.textContent = n ? `${n} perguntas · ${reviewMinutes(n)} min · ${left} por ver no banco` : "Já viste todas as perguntas";
   } catch { meta.textContent = ""; }
 }
 
@@ -129,7 +142,13 @@ async function startExam(examId) {
     n = reviewSize(c.n);
     minutes = reviewMinutes(c.n);
   }
-  if (!confirm(`${exam.title}\n${n} perguntas, ${minutes} minutos.\nO tempo começa já. Começar?`)) return;
+  if (examId === "inedito") {
+    const c = await api(`/api/ineditas?name=${encodeURIComponent(name)}`);
+    if (!c.n) { alert(`Com o nome "${name}" já viste todas as perguntas do banco.`); return; }
+    n = c.n;
+    minutes = reviewMinutes(c.n);
+  }
+  if (!confirm(`${exam.title}\n${n} perguntas, ${minutes} minutos.\nO tempo começa já. Se passar do tempo, podes continuar,\nmas o que responderes depois conta como errado. Começar?`)) return;
   const a = await api("/api/attempts", { method: "POST", body: JSON.stringify({ name, exam_id: examId }) });
   store.set(`sim_att_${a.attempt_id}`, {
     ...a, answers: {}, flags: {}, cur: 0, offset: a.started_at * 1000 - Date.now(),
@@ -154,9 +173,9 @@ async function exam(attemptId) {
   const now = () => Date.now() + st.offset;
   let submitting = false;
 
-  async function submit(auto) {
+  async function submit() {
     if (submitting) return;
-    if (!auto) {
+    {
       const left = st.questions.filter((q) => !(st.answers[q.id] || []).length).length;
       const flagged = Object.values(st.flags).filter(Boolean).length;
       const msg = [left ? `${left} perguntas sem resposta.` : "", flagged ? `${flagged} marcadas para rever.` : "", "Submeter o exame?"]
@@ -166,7 +185,9 @@ async function exam(attemptId) {
     submitting = true;
     stopTimer();
     try {
-      const rv = await api(`/api/attempts/${attemptId}/submit`, { method: "POST", body: JSON.stringify({ answers: st.answers }) });
+      const rv = await api(`/api/attempts/${attemptId}/submit`, {
+        method: "POST", body: JSON.stringify({ answers: st.answers, in_time: st.in_time || null }),
+      });
       const history = store.get("sim_history", []);
       const h = history.find((x) => x.id === attemptId);
       if (h) { h.pct = rv.pct; store.set("sim_history", history); }
@@ -178,12 +199,36 @@ async function exam(attemptId) {
     }
   }
 
+  const clock = (ms) => `${Math.floor(ms / 60000)}:${String(Math.floor((ms % 60000) / 1000)).padStart(2, "0")}`;
+
+  // 0:00 doesn't end the exam: the answers so far are frozen for the grade, and the student may go on.
+  // Anything answered or changed from here on counts as wrong (the review still says if it was right).
+  async function sendTimeUp() {
+    try {
+      await api(`/api/attempts/${attemptId}/time-up`, { method: "POST", body: JSON.stringify({ answers: st.in_time }) });
+      st.time_up_sent = true;
+      save();
+    } catch { /* retried on the next tick; submit also carries st.in_time */ }
+  }
+
   function renderTimer() {
     const ms = deadline - now();
-    if (ms <= 0) { timerEl.textContent = "0:00"; submit(true); return; }
-    const m = Math.floor(ms / 60000), s = Math.floor((ms % 60000) / 1000);
-    timerEl.textContent = `${m}:${String(s).padStart(2, "0")}`;
-    timerEl.classList.toggle("low", ms < 5 * 60000);
+    if (ms > 0) {
+      timerEl.textContent = clock(ms);
+      timerEl.classList.toggle("low", ms < 5 * 60000);
+      return;
+    }
+    timerEl.textContent = `+${clock(-ms)}`;
+    timerEl.classList.add("over");
+    if (!st.in_time) {
+      st.in_time = JSON.parse(JSON.stringify(st.answers));
+      save();
+      render();
+      alert("O tempo acabou.\n\nA nota conta só o que respondeste até agora. Podes continuar a treinar: " +
+        "o que responderes ou mudares a partir daqui conta como errado, mas na revisão vês se acertaste.\n\n" +
+        "Submete quando quiseres.");
+    }
+    if (!st.time_up_sent && (-ms) % 10000 < 1000) sendTimeUp();
   }
   stopTimer();
   timerEl.hidden = false;
@@ -195,10 +240,13 @@ async function exam(attemptId) {
     const q = st.questions[st.cur];
     const chosen = st.answers[q.id] || [];
     const multi = q.type === "multi";
+    const late = st.in_time && JSON.stringify([...chosen].sort()) !== JSON.stringify([...(st.in_time[q.id] || [])].sort());
     view.innerHTML = `
+      ${st.in_time ? `<div class="overtime-banner">Tempo esgotado. Estás a continuar fora do tempo: as respostas novas ou
+        mudadas contam como erradas na nota, mas vês na revisão se acertaste.</div>` : ""}
       <div class="card">
         <div class="qhead"><span>Pergunta ${st.cur + 1} de ${st.questions.length}</span>
-          <span>${multi ? "Escolhe duas" : "Escolhe uma"}</span></div>
+          <span>${late ? `<span class="tag bad">fora do tempo</span> ` : ""}${multi ? "Escolhe duas" : "Escolhe uma"}</span></div>
         <p class="qtext">${esc(q.question)}</p>
         ${q.options.map((o, i) => `
           <label class="opt ${chosen.includes(i) ? "sel" : ""}">
@@ -230,7 +278,7 @@ async function exam(attemptId) {
     document.getElementById("flag").addEventListener("change", (e) => { st.flags[q.id] = e.target.checked; save(); render(); });
     document.getElementById("prev").addEventListener("click", () => { st.cur--; save(); render(); });
     document.getElementById("next").addEventListener("click", () => { st.cur++; save(); render(); });
-    document.getElementById("submit").addEventListener("click", () => submit(false));
+    document.getElementById("submit").addEventListener("click", () => submit());
     view.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => { st.cur = Number(b.dataset.go); save(); render(); }));
   }
   save();
@@ -254,6 +302,11 @@ function renderReview(rv, opts = {}) {
   return `
     <h1>${esc(rv.exam_title)}</h1>
     <p class="muted">${esc(rv.name)} · ${new Date(rv.started_at * 1000).toLocaleString("pt-PT")}${mins != null ? ` · ${mins} min` : ""}${rv.late ? " · submetido fora do tempo" : ""}</p>
+    ${rv.overtime ? `<div class="overtime-banner">Passaste do tempo. A nota conta só as respostas que tinhas aos 0:00.
+      ${rv.overtime_n} pergunta${rv.overtime_n === 1 ? "" : "s"} respondida${rv.overtime_n === 1 ? "" : "s"} ou mudada${rv.overtime_n === 1 ? "" : "s"} depois
+      conta${rv.overtime_n === 1 ? "" : "m"} como errada${rv.overtime_n === 1 ? "" : "s"}; dessas, acertaste ${rv.overtime_right}.
+      Com mais tempo terias ${rv.correct + rv.overtime_right} de ${rv.total}. No exame real o tempo é fixo: treina o ritmo
+      (cerca de 1 minuto por pergunta).</div>` : ""}
     <div class="card row" style="gap:28px">
       <div><div class="score">${rv.pct}%</div><div class="muted">${rv.correct} de ${rv.total} certas</div></div>
       <div>
@@ -281,7 +334,8 @@ function renderQuestions(rv, filter) {
   return qs.map((q) => `
     <div class="card rq ${q.correct ? "right" : "wrong"}">
       <div class="qhead"><span>Pergunta ${q.n} · <b>${esc(q.tema || q.topic)}</b></span>
-        <span class="tag ${q.correct ? "" : "bad"}">${q.correct ? "Certa" : q.chosen.length ? "Errada" : "Sem resposta"}</span></div>
+        <span class="tag ${q.correct ? "" : "bad"}">${q.overtime ? `Fora do tempo · ${q.correct_after ? "estava certa" : "errada"}`
+          : q.correct ? "Certa" : q.chosen.length ? "Errada" : "Sem resposta"}</span></div>
       ${q.tema ? `<div class="small muted">${esc(q.domain_name)} · ${esc(q.topic)}</div>` : ""}
       <p class="qtext">${esc(q.question)}</p>
       ${q.options.map((o, i) => {

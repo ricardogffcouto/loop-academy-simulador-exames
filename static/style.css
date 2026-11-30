@@ -44,6 +44,8 @@ a { color: var(--brand-ink); }
 .who { color: var(--muted); margin-left: auto; font-size: 14px; }
 .timer { font-variant-numeric: tabular-nums; font-weight: 600; padding: 4px 10px; border-radius: 6px; background: var(--sel); }
 .timer.low { background: var(--bad-bg); color: var(--bad); }
+.timer.over { background: var(--bad); color: #fff; }
+.overtime-banner { background: var(--bad-bg); color: var(--bad); border-radius: 8px; padding: 10px 14px; margin: 0 0 14px; font-size: 14px; }
 main { max-width: 920px; margin: 0 auto; padding: 24px 16px 80px; }
 h1 { font-size: 26px; margin: 8px 0 4px; }
 h2 { font-size: 19px; margin: 28px 0 10px; }

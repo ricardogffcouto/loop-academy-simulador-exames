@@ -21,8 +21,8 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app.bank import (DOMAINS, TEMA_OF, TEMAS, by_domain, exam_catalog, is_correct, load_bank, load_mocks, new_order,
-                      pick_questions, review_exam, study_of)
+from app.bank import (DOMAINS, QUOTA_50, REVIEW_S_PER_Q, TEMA_OF, TEMAS, by_domain, exam_catalog, is_correct, load_bank,
+                      load_mocks, new_order, pick_questions, review_exam, study_of, unseen_exam)
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = ROOT / "static"
@@ -76,6 +76,11 @@ def init_db() -> None:
         # "apagar" in /formador hides an attempt (test runs, typos) but never removes the row
         if "deleted_at" not in columns:
             conn.execute("ALTER TABLE attempts ADD COLUMN deleted_at REAL")
+        # 30 Nov 2026: students may go on after the time is up. The answers they had at 0:00 (original indices)
+        # are what gets graded; anything answered or changed later counts as wrong. NULL = no overtime.
+        if "in_time_answers" not in columns:
+            conn.execute("ALTER TABLE attempts ADD COLUMN in_time_answers TEXT")
+            conn.execute("ALTER TABLE attempts ADD COLUMN time_up_at REAL")
 
 
 init_db()
@@ -90,10 +95,26 @@ class StartIn(BaseModel):
 
 class SubmitIn(BaseModel):
     answers: dict[str, list[int]]
+    # the browser's own 0:00 snapshot, used only if its time-up call never reached the server
+    in_time: dict[str, list[int]] | None = None
+
+
+class TimeUpIn(BaseModel):
+    answers: dict[str, list[int]]
 
 
 def orders_of(row: sqlite3.Row) -> dict[str, list[int]]:
     return json.loads(row["option_orders"] or "{}")
+
+
+def to_original(row: sqlite3.Row, shown: dict[str, list[int]]) -> dict[str, list[int]]:
+    """The browser sends display positions; the database stores original option indices."""
+    qids, orders, out = set(json.loads(row["question_ids"])), orders_of(row), {}
+    for k, v in shown.items():
+        if k in qids and v and k in BANK:
+            order = orders.get(k) or list(range(len(BANK[k]["options"])))
+            out[k] = sorted({order[i] if 0 <= i < len(order) else i for i in v})
+    return out
 
 
 def public_question(qid: str, order: list[int] | None = None) -> dict:
@@ -106,6 +127,7 @@ def public_question(qid: str, order: list[int] | None = None) -> dict:
 
 def review(row: sqlite3.Row) -> dict:
     answers = json.loads(row["answers"] or "{}")
+    in_time = json.loads(row["in_time_answers"]) if row["in_time_answers"] else None  # None: finished in time
     orders = orders_of(row)
     items, per_domain = [], {d: {"name": DOMAINS[d][0], "correct": 0, "total": 0} for d in DOMAINS}
     per_tema = {t: {"name": t, "correct": 0, "total": 0} for t in TEMAS}
@@ -114,7 +136,10 @@ def review(row: sqlite3.Row) -> dict:
         if q is None:  # question retired from the bank after this attempt
             continue
         chosen = answers.get(qid)
-        ok = is_correct(q, chosen)
+        ok_final = is_correct(q, chosen)
+        # after 0:00 only the answer the student had then counts; a later answer or change is graded wrong
+        overtime = in_time is not None and sorted(chosen or []) != sorted(in_time.get(qid) or [])
+        ok = is_correct(q, in_time.get(qid)) and not overtime if in_time is not None else ok_final
         per_domain[q["domain"]]["total"] += 1
         per_domain[q["domain"]]["correct"] += ok
         tema = TEMA_OF[q["topic"]]
@@ -125,15 +150,20 @@ def review(row: sqlite3.Row) -> dict:
         shown = lambda idx: sorted(order.index(i) for i in idx if 0 <= i < len(order))  # noqa: E731
         items.append({**public_question(qid, order), "domain_name": DOMAINS[q["domain"]][0], "topic": q["topic"],
                       "tema": tema, "study": study_of(q), "chosen": shown(chosen or []), "answer": shown(q["answer"]),
-                      "correct": ok,
+                      "correct": ok, "overtime": overtime, "correct_after": ok_final,
                       "explanation": q["explanation"], "source": q["source"]})
     total = len(items)
     correct = sum(i["correct"] for i in items)
+    overtime_n = sum(i["overtime"] for i in items)
     return {
         "attempt_id": row["id"], "name": row["name"], "exam_id": row["exam_id"], "exam_title": row["exam_title"],
         "started_at": row["started_at"], "submitted_at": row["submitted_at"],
         "duration_s": round(row["submitted_at"] - row["started_at"]) if row["submitted_at"] else None,
-        "late": bool(row["submitted_at"] and row["submitted_at"] - row["started_at"] > row["time_limit_s"] + GRACE_S),
+        # late = past the time with no 0:00 snapshot, so later answers were graded too (old attempts, lost calls)
+        "late": bool(in_time is None and row["submitted_at"]
+                     and row["submitted_at"] - row["started_at"] > row["time_limit_s"] + GRACE_S),
+        "overtime": in_time is not None, "overtime_n": overtime_n,
+        "overtime_right": sum(i["overtime"] and i["correct_after"] for i in items),
         "correct": correct, "total": total, "pct": round(100 * correct / total) if total else 0,
         "domains": [{"id": d, **v} for d, v in per_domain.items() if v["total"]],
         "temas": [v for v in per_tema.values() if v["total"]],
@@ -161,7 +191,22 @@ def failed_questions(name_key: str) -> list[str]:
         for qid in json.loads(r["question_ids"]):
             if qid in BANK:
                 last[qid] = is_correct(BANK[qid], answers.get(qid))
-    return [qid for qid, ok in last.items() if not ok]
+    # Retired-for-depth questions are out of the exam's scope, so they stop coming back (v1 ones still do).
+    return [qid for qid, ok in last.items() if not ok and not BANK[qid].get("retired")]
+
+
+def seen_questions(name_key: str) -> set[str]:
+    """Every question this student has had in any attempt, finished or not."""
+    with db() as conn:
+        rows = conn.execute("SELECT question_ids FROM attempts WHERE name_key = ? AND deleted_at IS NULL",
+                            (name_key,)).fetchall()
+    return {qid for r in rows for qid in json.loads(r["question_ids"])}
+
+
+def unseen_count(name_key: str) -> dict:
+    seen = seen_questions(name_key)
+    left = {d: sum(q not in seen for q in ids) for d, ids in by_domain(BANK).items()}
+    return {"n": sum(min(QUOTA_50[d], k) for d, k in left.items()), "left": sum(left.values())}
 
 
 def name_key(name: str) -> str:
@@ -175,7 +220,7 @@ def health():
 
 @app.get("/api/exams")
 def exams():
-    counts = {d: len(ids) for d, ids in by_domain(BANK).items()}  # active (v2) questions only
+    counts = {d: len(ids) for d, ids in by_domain(BANK).items()}  # active questions only
     return {"exams": CATALOG, "bank": {"total": sum(counts.values()), "domains": [
         {"id": d, "name": n, "weight": w, "count": counts[d]} for d, (n, w) in DOMAINS.items()]}}
 
@@ -183,6 +228,12 @@ def exams():
 @app.get("/api/erradas")
 def erradas(name: str = Query(min_length=2, max_length=40)):
     return {"n": len(failed_questions(name_key(name)))}
+
+
+@app.get("/api/ineditas")
+def ineditas(name: str = Query(min_length=2, max_length=40)):
+    """How big a "só perguntas novas" mock this name can get now, and how many unseen questions are left."""
+    return unseen_count(name_key(name))
 
 
 @app.post("/api/attempts")
@@ -193,6 +244,11 @@ def start(body: StartIn):
         if not failed:
             raise HTTPException(409, "Ainda não tens perguntas erradas com este nome. Faz um simulado primeiro.")
         picked = review_exam(failed, random.Random())
+    elif body.exam_id == "inedito":
+        qids = unseen_exam(BANK, seen_questions(name_key(name)), random.Random())
+        if not qids:
+            raise HTTPException(409, "Já viste todas as perguntas do banco com este nome.")
+        picked = ("Simulado aleatório · só perguntas novas", qids, len(qids) * REVIEW_S_PER_Q)
     else:
         picked = pick_questions(body.exam_id, BANK, MOCKS)
     if picked is None:
@@ -228,19 +284,34 @@ def submit(attempt_id: str, body: SubmitIn):
     row = get_row(attempt_id)
     if row["submitted_at"]:  # double click or a second tab: return the stored result
         return review(row)
-    qids = set(json.loads(row["question_ids"]))
-    orders = orders_of(row)
-    # the browser sends display positions; store original option indices
-    answers = {}
-    for k, v in body.answers.items():
-        if k in qids and v and k in BANK:
-            order = orders.get(k) or list(range(len(BANK[k]["options"])))
-            answers[k] = sorted({order[i] if 0 <= i < len(order) else i for i in v})
-    correct = sum(is_correct(BANK[q], answers.get(q)) for q in qids if q in BANK)
+    answers = to_original(row, body.answers)
+    now = time.time()
+    in_time = row["in_time_answers"]
+    if in_time is None and body.in_time is not None and now > row["started_at"] + row["time_limit_s"]:
+        in_time = json.dumps(to_original(row, body.in_time))  # the time-up call was lost: use the browser's copy
     with db() as conn:
-        conn.execute("UPDATE attempts SET submitted_at = ?, answers = ?, correct = ? WHERE id = ?",
-                     (time.time(), json.dumps(answers), correct, attempt_id))
-    return review(get_row(attempt_id))
+        conn.execute("UPDATE attempts SET submitted_at = ?, answers = ?, in_time_answers = ? WHERE id = ?",
+                     (now, json.dumps(answers), in_time, attempt_id))
+    rv = review(get_row(attempt_id))
+    with db() as conn:
+        conn.execute("UPDATE attempts SET correct = ? WHERE id = ?", (rv["correct"], attempt_id))
+    return rv
+
+
+@app.post("/api/attempts/{attempt_id}/time-up")
+def time_up(attempt_id: str, body: TimeUpIn):
+    """The browser calls this at 0:00 with the answers so far, then lets the student go on (graded wrong)."""
+    row = get_row(attempt_id)
+    if row["submitted_at"]:
+        raise HTTPException(409, "Já submetido")
+    if row["in_time_answers"] is not None:  # second tab or a retry: the first snapshot stands
+        return {"ok": True}
+    if time.time() < row["started_at"] + row["time_limit_s"] - 5:
+        raise HTTPException(409, "Ainda há tempo")
+    with db() as conn:
+        conn.execute("UPDATE attempts SET in_time_answers = ?, time_up_at = ? WHERE id = ?",
+                     (json.dumps(to_original(row, body.answers)), time.time(), attempt_id))
+    return {"ok": True}
 
 
 # ---------- instructor API ----------
@@ -266,6 +337,7 @@ def admin_attempts(x_admin_token: str | None = Header(None)):
         if r["submitted_at"]:
             rv = review(r)
             item.update(correct=rv["correct"], pct=rv["pct"], duration_s=rv["duration_s"], late=rv["late"],
+                        overtime_n=rv["overtime_n"] if rv["overtime"] else None,
                         domains={d["id"]: [d["correct"], d["total"]] for d in rv["domains"]})
             before.update(qids)
         out.append(item)

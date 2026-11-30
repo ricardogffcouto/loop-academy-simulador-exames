@@ -34,7 +34,7 @@
       ${attempts.map((a) => `<tr><td>${when(a.started_at)}</td><td>${esc(a.name)}</td><td>${esc(a.exam_title)}</td>
         <td class="num">${a.submitted_at ? `${pill(a.pct)} ${a.correct}/${a.total}` : `<span class="muted">em curso</span>`}</td>
         ${Object.keys(DOM).map((d) => `<td class="num">${a.domains && a.domains[d] ? `${a.domains[d][0]}/${a.domains[d][1]}` : ""}</td>`).join("")}
-        <td class="num">${a.duration_s != null ? Math.round(a.duration_s / 60) : ""}${a.late ? "*" : ""}</td>
+        <td class="num">${a.duration_s != null ? Math.round(a.duration_s / 60) : ""}${a.late ? "*" : ""}${a.overtime_n != null ? ` <span class="small muted" title="Passou do tempo: perguntas respondidas depois (contam como erradas)">+tempo (${a.overtime_n})</span>` : ""}</td>
         <td class="num">${a.seen_before_pct}%</td>
         <td>${a.submitted_at ? `<a href="#/tentativa/${a.attempt_id}">ver</a> · ` : ""}<a href="#" data-del="${a.attempt_id}"
           data-who="${esc(a.name)} · ${esc(a.exam_title)}" class="small">apagar</a></td></tr>`).join("")}
@@ -52,7 +52,7 @@
   async function students() {
     const { attempts } = await adm("/api/admin/attempts");
     const by = {};
-    const full = (x) => x.submitted_at && (x.exam_id.startsWith("mock") || x.exam_id === "aleatorio");
+    const full = (x) => x.submitted_at && (x.exam_id.startsWith("mock") || x.exam_id === "aleatorio" || x.exam_id === "inedito");
     const fresh = (x) => x.seen_before_pct <= FRESH_MAX;
     for (const a of attempts.filter(full)) {
       const k = a.name.toLocaleLowerCase("pt");
