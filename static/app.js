@@ -4,6 +4,7 @@ const timerEl = document.getElementById("timer");
 const whoEl = document.getElementById("who");
 const LETTERS = "ABCDE";
 const GOAL = 80;  // class readiness gate; NVIDIA does not publish the pass mark
+const REVIEW_MAX = 50, REVIEW_S_PER_Q = 72;  // "As que erraste": mirrors app/bank.py
 let tick = null;
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -48,6 +49,7 @@ async function home() {
     </button>`;
   const mocks = exams.filter((e) => e.kind === "mock");
   const others = exams.filter((e) => e.kind === "random");
+  const reviews = exams.filter((e) => e.kind === "review");
   const drills = exams.filter((e) => e.kind === "drill");
   view.innerHTML = `
     <h1>Simulados NCA-GENL</h1>
@@ -65,6 +67,10 @@ async function home() {
     <p class="small muted">Cada simulado tem perguntas diferentes, distribuídas como no exame:
       ${bank.domains.map((d) => `${esc(d.name)} ${Math.round(d.weight * 100)}%`).join(" · ")}.</p>
     <div class="grid">${mocks.map(card).join("")}${others.map(card).join("")}</div>
+    <h2>As que erraste</h2>
+    <p class="small muted">Só as perguntas que erraste da última vez que as viste, em todos os simulados feitos com o teu nome.
+      Quando acertas uma, sai da lista. Até ${REVIEW_MAX} perguntas, ${REVIEW_S_PER_Q} segundos cada (o ritmo do exame).</p>
+    <div class="grid">${reviews.map(card).join("")}</div>
     <h2>Treino por domínio</h2>
     <p class="small muted">20 perguntas ao acaso de um só domínio, para atacar o teu ponto fraco.</p>
     <div class="grid">${drills.map(card).join("")}</div>
@@ -77,8 +83,29 @@ async function home() {
     <p class="small muted" style="margin-top:28px">Banco com ${bank.total} perguntas originais, cada uma com explicação e fonte oficial.
       Não são perguntas do exame real: ninguém as pode publicar.</p>`;
   const input = document.getElementById("name");
-  input.addEventListener("input", () => { store.set("sim_name", input.value.trim()); setWho(); });
+  let debounce = null;
+  input.addEventListener("input", () => {
+    store.set("sim_name", input.value.trim());
+    setWho();
+    clearTimeout(debounce);
+    debounce = setTimeout(() => refreshErradas(input.value.trim()), 400);
+  });
+  refreshErradas(name);
   view.querySelectorAll("[data-exam]").forEach((b) => b.addEventListener("click", () => startExam(b.dataset.exam)));
+}
+
+const reviewSize = (n) => Math.min(n, REVIEW_MAX);
+const reviewMinutes = (n) => Math.ceil((reviewSize(n) * REVIEW_S_PER_Q) / 60);
+
+async function refreshErradas(name) {
+  const meta = document.querySelector('[data-exam="erradas"] .meta');
+  if (!meta) return;
+  if (name.length < 2) { meta.textContent = "Escreve o teu nome para ver quantas são"; return; }
+  try {
+    const { n } = await api(`/api/erradas?name=${encodeURIComponent(name)}`);
+    meta.textContent = n ? `${reviewSize(n)} perguntas · ${reviewMinutes(n)} min${n > REVIEW_MAX ? ` · ${n} erradas no total` : ""}`
+      : "Nenhuma errada por agora";
+  } catch { meta.textContent = ""; }
 }
 
 async function startExam(examId) {
@@ -89,7 +116,14 @@ async function startExam(examId) {
     return;
   }
   const exam = (await api("/api/exams")).exams.find((e) => e.id === examId);
-  if (!confirm(`${exam.title}\n${exam.n} perguntas, ${exam.minutes} minutos.\nO tempo começa já. Começar?`)) return;
+  let { n, minutes } = exam;
+  if (examId === "erradas") {
+    const c = await api(`/api/erradas?name=${encodeURIComponent(name)}`);
+    if (!c.n) { alert(`Ainda não há perguntas erradas com o nome "${name}". Faz um simulado primeiro.`); return; }
+    n = reviewSize(c.n);
+    minutes = reviewMinutes(c.n);
+  }
+  if (!confirm(`${exam.title}\n${n} perguntas, ${minutes} minutos.\nO tempo começa já. Começar?`)) return;
   const a = await api("/api/attempts", { method: "POST", body: JSON.stringify({ name, exam_id: examId }) });
   store.set(`sim_att_${a.attempt_id}`, {
     ...a, answers: {}, flags: {}, cur: 0, offset: a.started_at * 1000 - Date.now(),
@@ -199,6 +233,14 @@ async function exam(attemptId) {
 
 // ---------- result ----------
 
+function bars(rows) {
+  return `<div class="bars">${rows.map((d) => {
+    const p = Math.round((100 * d.correct) / d.total);
+    return `<div class="bar"><span>${esc(d.name)}</span><div class="track"><div class="fill ${p < 70 ? "weak" : ""}" style="width:${p}%"></div></div>
+      <span class="num">${d.correct}/${d.total}</span></div>`;
+  }).join("")}</div>`;
+}
+
 function renderReview(rv, opts = {}) {
   const passed = rv.pct >= GOAL;
   const wrong = rv.questions.filter((q) => !q.correct).length;
@@ -215,11 +257,10 @@ function renderReview(rv, opts = {}) {
       </div>
     </div>
     <h2>Por domínio</h2>
-    <div class="bars">${rv.domains.map((d) => {
-      const p = Math.round((100 * d.correct) / d.total);
-      return `<div class="bar"><span>${esc(d.name)}</span><div class="track"><div class="fill ${p < 70 ? "weak" : ""}" style="width:${p}%"></div></div>
-        <span class="num">${d.correct}/${d.total}</span></div>`;
-    }).join("")}</div>
+    ${bars(rv.domains)}
+    ${rv.temas ? `<h2>Por tema</h2>
+    <p class="small muted">Os 8 temas da ficha de estudo dos simulados. Cada pergunta abaixo diz a que tema pertence.</p>
+    ${bars(rv.temas)}` : ""}
     <div class="tabs" id="tabs">
       <button data-f="wrong" class="on">Erradas (${wrong})</button>
       <button data-f="all">Todas (${rv.total})</button>
@@ -233,8 +274,9 @@ function renderQuestions(rv, filter) {
   if (!qs.length) return `<p class="muted">Nenhuma pergunta errada. Muito bem!</p>`;
   return qs.map((q) => `
     <div class="card rq ${q.correct ? "right" : "wrong"}">
-      <div class="qhead"><span>Pergunta ${q.n} · ${esc(q.topic)}</span>
+      <div class="qhead"><span>Pergunta ${q.n} · <b>${esc(q.tema || q.topic)}</b></span>
         <span class="tag ${q.correct ? "" : "bad"}">${q.correct ? "Certa" : q.chosen.length ? "Errada" : "Sem resposta"}</span></div>
+      ${q.tema ? `<div class="small muted">${esc(q.domain_name)} · ${esc(q.topic)}</div>` : ""}
       <p class="qtext">${esc(q.question)}</p>
       ${q.options.map((o, i) => {
         const isAns = q.answer.includes(i), isChosen = q.chosen.includes(i);
@@ -244,7 +286,8 @@ function renderQuestions(rv, filter) {
           <span>${mark}${isChosen ? " <span class='small muted'>a tua</span>" : ""}</span></div>`;
       }).join("")}
       <div class="expl"><b>Porquê:</b> ${esc(q.explanation)}<br>
-        <span class="small">Investiga: <a href="${esc(q.source.url)}" target="_blank" rel="noopener">${esc(q.source.title)}</a></span></div>
+        <span class="small">Investiga: <a href="${esc(q.source.url)}" target="_blank" rel="noopener">${esc(q.source.title)}</a></span>
+        ${q.study && q.study.length ? `<br><span class="small"><b>Onde estudar:</b> ${q.study.map(esc).join(" · ")}</span>` : ""}</div>
     </div>`).join("");
 }
 

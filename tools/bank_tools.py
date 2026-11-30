@@ -41,6 +41,8 @@ def check() -> None:
         print(f"  {d:5} {n:4}  (multi {by[(d, 'multi')]})  need {QUOTA_50[d] * N_MOCKS} for {N_MOCKS} mocks")
     multi = sum(q["type"] == "multi" for q in qs)
     print(f"select-two share: {100 * multi / len(qs):.0f}%")
+    default = [q["id"] for q in qs if not q.get("study")]
+    print(f"without their own study list (using the topic default): {len(default)}", *default[:20])
 
     singles = [q for q in qs if q["type"] == "single"]
     longest = [q for q in singles if max(range(4), key=lambda i: len(q["options"][i])) == q["answer"][0]]
@@ -119,7 +121,9 @@ def mocks() -> None:
     for i, ids in enumerate(decks, 1):
         rng.shuffle(ids)
         out.append({"id": f"mock-{i}", "title": f"Simulado {i}", "question_ids": ids})
-    MOCKS_FILE.write_text(json.dumps({"mocks": out}, indent=1) + "\n")
+    # Themed mocks (e.g. mock-lacunas) are hand-picked from weak topics: keep them as they are.
+    themed = [m for m in json.loads(MOCKS_FILE.read_text())["mocks"] if m.get("themed")] if MOCKS_FILE.exists() else []
+    MOCKS_FILE.write_text(json.dumps({"mocks": out + themed}, indent=1) + "\n")
     for m in out:
         dom = collections.Counter(bank[q]["domain"] for q in m["question_ids"])
         multi = sum(bank[q]["type"] == "multi" for q in m["question_ids"])

@@ -17,8 +17,12 @@ def client(tmp_path, monkeypatch):
 
 def test_bank_and_mocks_are_consistent():
     bank = load_bank()
-    mocks = load_mocks(bank)
+    all_mocks = load_mocks(bank)
+    mocks = [m for m in all_mocks if not m.get("themed")]
     assert len(mocks) == 6
+    for m in all_mocks:
+        if m.get("themed"):
+            assert len(m["question_ids"]) == len(set(m["question_ids"])) == 50
     seen = [q for m in mocks for q in m["question_ids"]]
     assert len(seen) == len(set(seen)), "mocks must not share questions"
     for m in mocks:
@@ -77,3 +81,47 @@ def test_random_and_drill_exams(client):
     d = client.post("/api/attempts", json={"name": "Zé", "exam_id": "treino-sw"}).json()
     assert len(d["questions"]) == 20 and all(app.main.BANK[q["id"]]["domain"] == "sw" for q in d["questions"])
     assert client.post("/api/attempts", json={"name": "Zé", "exam_id": "nope"}).status_code == 404
+
+
+def test_review_shows_tema_per_question(client):
+    from app.bank import TEMAS
+    a = client.post("/api/attempts", json={"name": "Ana", "exam_id": "mock-1"}).json()
+    rv = client.post(f"/api/attempts/{a['attempt_id']}/submit", json={"answers": {}}).json()
+    assert all(q["tema"] in TEMAS and q["domain_name"] for q in rv["questions"])
+    assert sum(t["total"] for t in rv["temas"]) == 50
+    assert all(q["study"] for q in rv["questions"]), "every question says where it is taught"
+
+
+def test_every_question_has_its_own_study_list():
+    from app.bank import MATERIAIS
+    bank = load_bank()
+    assert all(q.get("study") and set(q["study"]) <= set(MATERIAIS) for q in bank.values())
+
+
+def test_new_question_falls_back_to_topic_and_rejects_unknowns():
+    from app.bank import BankError, TOPIC_STUDY, study_of, validate
+    q = dict(next(iter(load_bank().values())))
+    q.pop("study")
+    validate(q, "new")
+    assert study_of(q) and len(study_of(q)) == len(TOPIC_STUDY[q["topic"]])
+    with pytest.raises(BankError, match="study material"):
+        validate({**q, "study": ["lab99"]}, "new")
+
+
+def test_erradas_keeps_only_questions_still_wrong(client):
+    import app.main
+    assert client.post("/api/attempts", json={"name": "Rita", "exam_id": "erradas"}).status_code == 409
+    a = client.post("/api/attempts", json={"name": "Rita", "exam_id": "treino-tai"}).json()
+    ids = [q["id"] for q in a["questions"]]
+    right = {q: app.main.BANK[q]["answer"] for q in ids[:5]}
+    client.post(f"/api/attempts/{a['attempt_id']}/submit", json={"answers": right})
+    # same student, different spacing and case
+    assert client.get("/api/erradas", params={"name": " rita "}).json()["n"] == 15
+    e = client.post("/api/attempts", json={"name": "RITA", "exam_id": "erradas"}).json()
+    assert sorted(q["id"] for q in e["questions"]) == sorted(ids[5:])
+    assert e["time_limit_s"] == 15 * 72
+    # fixing two of them in the review takes them off the list; other students are not affected
+    fixed = {q: app.main.BANK[q]["answer"] for q in ids[5:7]}
+    client.post(f"/api/attempts/{e['attempt_id']}/submit", json={"answers": fixed})
+    assert client.get("/api/erradas", params={"name": "Rita"}).json()["n"] == 13
+    assert client.get("/api/erradas", params={"name": "Outro"}).json()["n"] == 0

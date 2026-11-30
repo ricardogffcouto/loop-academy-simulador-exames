@@ -8,6 +8,7 @@ import csv
 import io
 import json
 import os
+import random
 import secrets
 import sqlite3
 import time
@@ -20,7 +21,8 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app.bank import DOMAINS, exam_catalog, is_correct, load_bank, load_mocks, pick_questions
+from app.bank import (DOMAINS, TEMA_OF, TEMAS, exam_catalog, is_correct, load_bank, load_mocks, pick_questions,
+                      review_exam, study_of)
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = ROOT / "static"
@@ -90,6 +92,7 @@ def public_question(qid: str) -> dict:
 def review(row: sqlite3.Row) -> dict:
     answers = json.loads(row["answers"] or "{}")
     items, per_domain = [], {d: {"name": DOMAINS[d][0], "correct": 0, "total": 0} for d in DOMAINS}
+    per_tema = {t: {"name": t, "correct": 0, "total": 0} for t in TEMAS}
     for qid in json.loads(row["question_ids"]):
         q = BANK.get(qid)
         if q is None:  # question retired from the bank after this attempt
@@ -98,8 +101,12 @@ def review(row: sqlite3.Row) -> dict:
         ok = is_correct(q, chosen)
         per_domain[q["domain"]]["total"] += 1
         per_domain[q["domain"]]["correct"] += ok
-        items.append({**public_question(qid), "topic": q["topic"], "chosen": chosen or [], "answer": q["answer"],
-                      "correct": ok, "explanation": q["explanation"], "source": q["source"]})
+        tema = TEMA_OF[q["topic"]]
+        per_tema[tema]["total"] += 1
+        per_tema[tema]["correct"] += ok
+        items.append({**public_question(qid), "domain_name": DOMAINS[q["domain"]][0], "topic": q["topic"],
+                      "tema": tema, "study": study_of(q), "chosen": chosen or [], "answer": q["answer"], "correct": ok,
+                      "explanation": q["explanation"], "source": q["source"]})
     total = len(items)
     correct = sum(i["correct"] for i in items)
     return {
@@ -109,6 +116,7 @@ def review(row: sqlite3.Row) -> dict:
         "late": bool(row["submitted_at"] and row["submitted_at"] - row["started_at"] > row["time_limit_s"] + GRACE_S),
         "correct": correct, "total": total, "pct": round(100 * correct / total) if total else 0,
         "domains": [{"id": d, **v} for d, v in per_domain.items() if v["total"]],
+        "temas": [v for v in per_tema.values() if v["total"]],
         "questions": items,
     }
 
@@ -119,6 +127,24 @@ def get_row(attempt_id: str) -> sqlite3.Row:
     if row is None:
         raise HTTPException(404, "Tentativa não encontrada")
     return row
+
+
+def failed_questions(name_key: str) -> list[str]:
+    """Questions this student got wrong the last time they saw them (getting one right takes it off the list)."""
+    with db() as conn:
+        rows = conn.execute("SELECT question_ids, answers FROM attempts WHERE name_key = ? AND submitted_at IS NOT NULL"
+                            " ORDER BY submitted_at", (name_key,)).fetchall()
+    last: dict[str, bool] = {}
+    for r in rows:
+        answers = json.loads(r["answers"] or "{}")
+        for qid in json.loads(r["question_ids"]):
+            if qid in BANK:
+                last[qid] = is_correct(BANK[qid], answers.get(qid))
+    return [qid for qid, ok in last.items() if not ok]
+
+
+def name_key(name: str) -> str:
+    return " ".join(name.split()).casefold()
 
 
 @app.get("/health")
@@ -135,10 +161,21 @@ def exams():
         {"id": d, "name": n, "weight": w, "count": counts[d]} for d, (n, w) in DOMAINS.items()]}}
 
 
+@app.get("/api/erradas")
+def erradas(name: str = Query(min_length=2, max_length=40)):
+    return {"n": len(failed_questions(name_key(name)))}
+
+
 @app.post("/api/attempts")
 def start(body: StartIn):
     name = " ".join(body.name.split())
-    picked = pick_questions(body.exam_id, BANK, MOCKS)
+    if body.exam_id == "erradas":
+        failed = failed_questions(name_key(name))
+        if not failed:
+            raise HTTPException(409, "Ainda não tens perguntas erradas com este nome. Faz um simulado primeiro.")
+        picked = review_exam(failed, random.Random())
+    else:
+        picked = pick_questions(body.exam_id, BANK, MOCKS)
     if picked is None:
         raise HTTPException(404, "Exame desconhecido")
     title, qids, limit = picked
@@ -148,7 +185,7 @@ def start(body: StartIn):
         conn.execute(
             "INSERT INTO attempts (id, name, name_key, exam_id, exam_title, question_ids, time_limit_s, started_at,"
             " total) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (attempt_id, name, name.casefold(), body.exam_id, title, json.dumps(qids), limit, now, len(qids)),
+            (attempt_id, name, name_key(name), body.exam_id, title, json.dumps(qids), limit, now, len(qids)),
         )
     return {"attempt_id": attempt_id, "exam_title": title, "time_limit_s": limit, "started_at": now,
             "questions": [public_question(q) for q in qids]}

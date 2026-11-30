@@ -15,6 +15,8 @@ perguntas cada aluno errou.
 | Simulado 1 a 6 | 50 | 60 min | Fixos e disjuntos: cada pergunta do banco aparece em exatamente um. Todos os alunos fazem as mesmas perguntas, por isso dá para comparar. |
 | Simulado aleatório | 50 | 60 min | Sorteado do banco inteiro com a distribuição do exame, para repetir. |
 | Treino por domínio | 20 | 24 min | Atacar um domínio fraco. |
+| As que erraste | até 50 | 72 s/pergunta | As perguntas que o aluno (pelo nome) errou da última vez que as viu, em qualquer simulado. Acertar tira-a da lista. |
+| Simulado · Lacunas | 50 | 60 min | Temático (25 nov): os temas onde a turma mais falhou (GPU, stack NVIDIA, "select two"). 27 perguntas novas (`data/bank/lacunas-1.json`) + 23 do banco que ninguém tinha visto. Marcado `"themed": true` em `mocks.json`: não segue os pesos do exame, e o `mocks` não lhe toca. |
 
 Cada simulado segue os pesos oficiais: Core ML & AI 15 · Software Development 12 · Experimentation 11 ·
 Data Analysis 7 · Trustworthy AI 5. Cerca de 22% das perguntas são "select two", como no exame real (os
@@ -37,6 +39,10 @@ Cada pergunta tem:
  "explanation": "porquê a certa é certa e as outras não",
  "source": {"title": "TensorRT-LLM, Paged Attention, IFB and Request Scheduling", "url": "https://..."}}
 ```
+
+Cada `topic` pertence a um dos 8 temas da ficha de estudo dos simulados (`TEMAS` em `app/bank.py`). A revisão mostra a nota por tema e o tema de cada pergunta. Um tópico novo sem tema faz o arranque falhar, de propósito.
+
+**Onde estudar.** Cada pergunta tem um campo `study` com os materiais do curso onde é ensinada (labs e fichas; os nomes estão em `MATERIAIS` em `app/bank.py`), e a revisão mostra-os por baixo da explicação. O mapa inicial (26 nov) vem da auditoria pergunta a pergunta em `loop-ai-academy/AI Track/2026-week2/planning/simulados-vs-labs-coverage.tsv`, mais os Labs 12–17 e as fichas Tema 1–7 feitos depois. **Perguntas novas:** escrever o `study` à mão; sem ele, a pergunta herda o default do tópico (`TOPIC_STUDY`), e o `check` lista-as. Um tópico sem default, ou um material que não existe, faz o arranque falhar.
 
 `type` é `single` (4 opções, 1 certa) ou `multi` (5 opções, 2 certas, e o enunciado diz "(Select two.)").
 
