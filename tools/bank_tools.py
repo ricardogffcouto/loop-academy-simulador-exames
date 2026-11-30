@@ -3,13 +3,15 @@
     python3 tools/bank_tools.py check            # validate + quality report (answer length bias, positions, counts)
     python3 tools/bank_tools.py apply FIX.json   # merge per-question overrides into the bank files
     python3 tools/bank_tools.py shuffle          # shuffle option order of NEW questions only (marks them "shuffled")
-    python3 tools/bank_tools.py mocks            # rebuild data/mocks.json: 6 disjoint mocks of 50 with the exam's domain split
+    python3 tools/bank_tools.py mocks            # rebuild the v2 mocks (Simulado 7-12): 6 disjoint mocks of 50, exam split
     python3 tools/bank_tools.py links            # check that every source URL answers
+    python3 tools/bank_tools.py similar          # v2 questions that look like a v1 question (memorized answers carry over)
 """
 
 import collections
 import json
 import random
+import re
 import sys
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -17,9 +19,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from app.bank import BANK_DIR, DOMAINS, MOCKS_FILE, QUOTA_50, load_bank  # noqa: E402
+from app.bank import BANK_DIR, DOMAINS, MOCKS_FILE, QUOTA_50, is_v1, load_bank  # noqa: E402
 
 N_MOCKS = 6
+FIRST_V2_MOCK = 7  # Simulados 1-6 are v1 and are never rebuilt: old attempts point at them
 
 
 def files():
@@ -52,6 +55,9 @@ def check() -> None:
     print(f"correct option >25% longer than every distractor: {len(much)}")
     for q in much:
         print("   ", q["id"])
+    v2 = [q for q in qs if not is_v1(q)]
+    print(f"v2 (active): {len(v2)}  " + "  ".join(
+        f"{d} {sum(q['domain'] == d for q in v2)}/{QUOTA_50[d] * N_MOCKS}" for d in DOMAINS))
     pos = collections.Counter(a for q in qs for a in q["answer"])
     print("answer positions:", dict(sorted(pos.items())))
     texts = collections.Counter(q["question"].strip().lower() for q in qs)
@@ -99,8 +105,8 @@ def shuffle() -> None:
 def mocks() -> None:
     """Deal each domain's questions round-robin over the mocks, sorted by topic, so every mock
     gets the same domain split, a spread of topics and a similar number of select-two items."""
-    bank = load_bank()
-    rng = random.Random("mocks-v1")
+    bank = {qid: q for qid, q in load_bank().items() if not is_v1(q)}
+    rng = random.Random("mocks-v2")
     decks: list[list[str]] = [[] for _ in range(N_MOCKS)]
     multi_count = [0] * N_MOCKS
     for d, quota in QUOTA_50.items():
@@ -118,12 +124,13 @@ def mocks() -> None:
             decks[m].append(q["id"])
             taken[m] += 1
     out = []
-    for i, ids in enumerate(decks, 1):
+    for i, ids in enumerate(decks, FIRST_V2_MOCK):
         rng.shuffle(ids)
         out.append({"id": f"mock-{i}", "title": f"Simulado {i}", "question_ids": ids})
-    # Themed mocks (e.g. mock-lacunas) are hand-picked from weak topics: keep them as they are.
-    themed = [m for m in json.loads(MOCKS_FILE.read_text())["mocks"] if m.get("themed")] if MOCKS_FILE.exists() else []
-    MOCKS_FILE.write_text(json.dumps({"mocks": out + themed}, indent=1) + "\n")
+    # Keep every mock that isn't a v2 mock exactly as it is: v1 mocks (old attempts) and themed ones.
+    v2_ids = {m["id"] for m in out}
+    kept = [m for m in json.loads(MOCKS_FILE.read_text())["mocks"] if m["id"] not in v2_ids] if MOCKS_FILE.exists() else []
+    MOCKS_FILE.write_text(json.dumps({"mocks": kept + out}, indent=1) + "\n")
     for m in out:
         dom = collections.Counter(bank[q]["domain"] for q in m["question_ids"])
         multi = sum(bank[q]["type"] == "multi" for q in m["question_ids"])
@@ -151,7 +158,33 @@ def links() -> None:
         print(f"  {s}  {u}  {ids}")
 
 
+def words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+", text.lower()) if len(w) > 2}
+
+
+def jaccard(a: set[str], b: set[str]) -> float:
+    return len(a & b) / len(a | b) if a and b else 0.0
+
+
+def similar() -> None:
+    """Flag bank-v2 questions whose stem or correct answer is close to a v1 question's.
+    v2 must test v1's concepts from a new angle: a student who memorized v1 should gain nothing."""
+    bank = load_bank()
+    v1 = [q for q in bank.values() if is_v1(q)]
+    v2 = [q for q in bank.values() if not is_v1(q)]
+    keyed = lambda q: words(" ".join(q["options"][a] for a in q["answer"]))  # noqa: E731
+    flagged = 0
+    for q in v2:
+        stem, key = words(q["question"]), keyed(q)
+        best = max(v1, key=lambda o: max(jaccard(stem, words(o["question"])), jaccard(key, keyed(o))))
+        s_stem, s_key = jaccard(stem, words(best["question"])), jaccard(key, keyed(best))
+        if s_stem >= 0.45 or s_key >= 0.6:
+            flagged += 1
+            print(f"{q['id']} ~ {best['id']}  stem {s_stem:.2f}  answer {s_key:.2f}")
+    print(f"{len(v2)} v2 questions, {flagged} look like a v1 question")
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "check"
-    {"check": check, "shuffle": shuffle, "mocks": mocks, "links": links}.get(cmd, lambda: apply(sys.argv[2]))() \
+    {"check": check, "shuffle": shuffle, "mocks": mocks, "links": links, "similar": similar}.get(cmd, lambda: apply(sys.argv[2]))() \
         if cmd != "apply" else apply(sys.argv[2])

@@ -15,6 +15,7 @@
     if (!r.ok) throw new Error((await r.json()).detail || r.statusText);
     return r.json();
   });
+  const FRESH_MAX = 20;  // readiness only counts mocks where at most this % of questions were seen before
   const DOM = { core: "Core", sw: "SW Dev", exp: "Exper.", da: "Data", tai: "Trust" };
   const pill = (p) => `<span class="pill ${p >= 80 ? "ok" : p < 70 ? "bad" : "mid"}">${p}%</span>`;
   const when = (t) => new Date(t * 1000).toLocaleString("pt-PT", { dateStyle: "short", timeStyle: "short" });
@@ -29,17 +30,20 @@
     view.innerHTML = `<h1>Tentativas</h1>${tabs("")}
       <p class="muted">${done.length} submetidas · ${attempts.length - done.length} em curso ou abandonadas.</p>
       <table><tr><th>Início</th><th>Aluno</th><th>Exame</th><th class="num">Nota</th>
-        ${Object.values(DOM).map((d) => `<th class="num">${d}</th>`).join("")}<th class="num">Min</th><th></th></tr>
+        ${Object.values(DOM).map((d) => `<th class="num">${d}</th>`).join("")}<th class="num">Min</th><th class="num" title="Perguntas que este aluno já tinha visto numa tentativa anterior">Já vistas</th><th></th></tr>
       ${attempts.map((a) => `<tr><td>${when(a.started_at)}</td><td>${esc(a.name)}</td><td>${esc(a.exam_title)}</td>
         <td class="num">${a.submitted_at ? `${pill(a.pct)} ${a.correct}/${a.total}` : `<span class="muted">em curso</span>`}</td>
         ${Object.keys(DOM).map((d) => `<td class="num">${a.domains && a.domains[d] ? `${a.domains[d][0]}/${a.domains[d][1]}` : ""}</td>`).join("")}
         <td class="num">${a.duration_s != null ? Math.round(a.duration_s / 60) : ""}${a.late ? "*" : ""}</td>
+        <td class="num">${a.seen_before_pct}%</td>
         <td>${a.submitted_at ? `<a href="#/tentativa/${a.attempt_id}">ver</a> · ` : ""}<a href="#" data-del="${a.attempt_id}"
           data-who="${esc(a.name)} · ${esc(a.exam_title)}" class="small">apagar</a></td></tr>`).join("")}
-      </table><p class="small muted">* submetido depois do tempo limite.</p>`;
+      </table><p class="small muted">* submetido depois do tempo limite. "Já vistas": % das perguntas que o aluno já
+        tinha respondido antes; acima de ${FRESH_MAX}% a nota mede memória, não preparação. "Apagar" esconde a tentativa
+        (testes, nomes errados) mas guarda-a na base de dados.</p>`;
     view.querySelectorAll("[data-del]").forEach((el) => el.addEventListener("click", async (e) => {
       e.preventDefault();
-      if (!confirm(`Apagar a tentativa de ${el.dataset.who}? Não dá para desfazer.`)) return;
+      if (!confirm(`Esconder a tentativa de ${el.dataset.who}? Fica guardada na base de dados.`)) return;
       await fetch(`/api/admin/attempts/${el.dataset.del}`, { method: "DELETE", headers: { "X-Admin-Token": token() } });
       attempts();
     }));
@@ -49,6 +53,7 @@
     const { attempts } = await adm("/api/admin/attempts");
     const by = {};
     const full = (x) => x.submitted_at && (x.exam_id.startsWith("mock") || x.exam_id === "aleatorio");
+    const fresh = (x) => x.seen_before_pct <= FRESH_MAX;
     for (const a of attempts.filter(full)) {
       const k = a.name.toLocaleLowerCase("pt");
       (by[k] ||= { name: a.name, list: [], dom: {} }).list.push(a);
@@ -58,12 +63,13 @@
     }
     const rows = Object.values(by).sort((a, b) => a.name.localeCompare(b.name, "pt"));
     view.innerHTML = `<h1>Alunos</h1>${tabs("alunos")}
-      <p class="muted">Só simulados completos (fixos e aleatórios). "Pronto" = as duas últimas tentativas com 80% ou mais.</p>
+      <p class="muted">Só simulados completos (fixos e aleatórios). "Pronto" = os dois últimos simulados <b>com perguntas novas
+        para o aluno</b> (até ${FRESH_MAX}% já vistas) com 80% ou mais. Repetir perguntas decoradas não conta.</p>
       <table><tr><th>Aluno</th><th class="num">Simulados</th><th>Últimas notas</th><th class="num">Melhor</th>
         ${Object.values(DOM).map((d) => `<th class="num">${d}</th>`).join("")}<th>Pronto?</th></tr>
       ${rows.map((s) => {
         const list = s.list.sort((a, b) => a.started_at - b.started_at);
-        const last2 = list.slice(-2);
+        const last2 = list.filter(fresh).slice(-2);
         const ready = last2.length === 2 && last2.every((a) => a.pct >= 80);
         return `<tr><td>${esc(s.name)}</td><td class="num">${list.length}</td>
           <td>${list.slice(-5).map((a) => `<a href="#/tentativa/${a.attempt_id}" title="${esc(a.exam_title)}">${pill(a.pct)}</a>`).join(" ")}</td>

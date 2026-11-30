@@ -12,11 +12,11 @@ perguntas cada aluno errou.
 
 | Exame | Perguntas | Tempo | Para quê |
 |---|---|---|---|
-| Simulado 1 a 6 | 50 | 60 min | Fixos e disjuntos: cada pergunta do banco aparece em exatamente um. Todos os alunos fazem as mesmas perguntas, por isso dá para comparar. |
-| Simulado aleatório | 50 | 60 min | Sorteado do banco inteiro com a distribuição do exame, para repetir. |
-| Treino por domínio | 20 | 24 min | Atacar um domínio fraco. |
+| Simulado 7 a 12 | 50 | 60 min | Banco v2 (30 nov). Fixos e disjuntos: cada pergunta v2 aparece em exatamente um. Todos os alunos fazem as mesmas perguntas, por isso dá para comparar. |
+| Simulado aleatório | 50 | 60 min | Sorteado do banco v2 com a distribuição do exame, para repetir. |
+| Treino por domínio | 20 | 24 min | Atacar um domínio fraco (só banco v2). |
 | As que erraste | até 50 | 72 s/pergunta | As perguntas que o aluno (pelo nome) errou da última vez que as viu, em qualquer simulado. Acertar tira-a da lista. |
-| Simulado · Lacunas | 50 | 60 min | Temático (25 nov): os temas onde a turma mais falhou (GPU, stack NVIDIA, "select two"). 27 perguntas novas (`data/bank/lacunas-1.json`) + 23 do banco que ninguém tinha visto. Marcado `"themed": true` em `mocks.json`: não segue os pesos do exame, e o `mocks` não lhe toca. |
+| Simulados antigos: 1 a 6 e Lacunas | 50 | 60 min | Banco v1, retirado a 30 nov porque a turma já o tinha decorado. Continuam a abrir, numa secção à parte, e todas as tentativas antigas continuam revisáveis. Lacunas: | Temático (25 nov): os temas onde a turma mais falhou (GPU, stack NVIDIA, "select two"). 27 perguntas novas (`data/bank/lacunas-1.json`) + 23 do banco que ninguém tinha visto. Marcado `"themed": true` em `mocks.json`: não segue os pesos do exame, e o `mocks` não lhe toca. |
 
 Cada simulado segue os pesos oficiais: Core ML & AI 15 · Software Development 12 · Experimentation 11 ·
 Data Analysis 7 · Trustworthy AI 5. Cerca de 22% das perguntas são "select two", como no exame real (os
@@ -27,7 +27,28 @@ dois simulados seguidos** antes de marcar o exame. A página "Alunos" do formado
 
 ## O banco de perguntas
 
-300 perguntas originais em `data/bank/*.json`, escritas a partir dos objetivos oficiais e das leituras
+### v1 e v2: nada se apaga
+
+A 30 nov 2026 a turma já tinha visto 312 das 327 perguntas, a maioria 6 a 9 vezes: as notas mediam memória.
+Por isso há duas versões do banco, nos mesmos ficheiros:
+
+- **v1** (ids `xxx-001` a `xxx-200`, ficheiros `core-1.json` … `lacunas-1.json`): **retirada, não apagada.** Nunca
+  entra num exame novo (aleatório, treinos, simulados 7–12), mas continua carregada para sempre: as revisões
+  antigas, a página do formador, o CSV e "As que erraste" dependem dela. Os Simulados 1–6 e Lacunas continuam a abrir.
+- **v2** (ids a partir de `xxx-201`, ficheiros `v2-*.json`): perguntas novas que testam os mesmos conceitos por outro
+  ângulo, por isso decorar a v1 não ajuda. `bank_tools.py similar` bloqueia as que se parecem com uma da v1.
+
+A fronteira é `V2_FIRST_ID` em `app/bank.py`. Para retirar a v2 um dia, faz-se o mesmo: um banco v3 com ids novos.
+O estado do banco antes da v2 está no tag git `bank-v1`.
+
+**Opções baralhadas em cada tentativa.** Cada tentativa guarda a sua ordem das opções (`option_orders`), e as respostas
+ficam sempre guardadas como índices da ordem do banco. "É a C" deixa de funcionar, e as tentativas antigas (sem ordem
+guardada) mostram-se exatamente como antes.
+
+**"Já vistas".** A página do formador mostra, por tentativa, a % de perguntas que o aluno já tinha respondido antes.
+"Pronto" só conta simulados com até 20% de perguntas já vistas.
+
+627 perguntas originais em `data/bank/*.json`: 327 da v1 (retirada, ver abaixo) e 300 da v2, que alimenta os exames novos. A v1 foi escrita a partir dos objetivos oficiais e das leituras
 recomendadas na página da certificação (nov. 2026). Não são perguntas do exame real: essas não se podem
 publicar, e os sites de "dumps" violam as regras da NVIDIA.
 
@@ -47,6 +68,15 @@ Cada `topic` pertence a um dos 8 temas da ficha de estudo dos simulados (`TEMAS`
 `type` é `single` (4 opções, 1 certa) ou `multi` (5 opções, 2 certas, e o enunciado diz "(Select two.)").
 
 ### Como foi verificado
+
+**v2 (30 nov 2026):** escrita por domínio com as mesmas regras da v1 (passos 1–6 abaixo), mais duas verificações:
+`similar` (nenhuma pergunta v2 parecida com uma v1) e uma **resolução às cegas**: um revisor independente respondeu às
+300 sem ver a chave e concordou em 300/300; as 2 que assinalou como ambíguas ou desatualizadas (tai-219, sw-205)
+foram reescritas. Os pesos do exame foram confirmados na página oficial a 30 nov 2026 (30/24/22/14/10, sem mudanças).
+A v1 foi re-auditada no mesmo dia (`docs/v1-audit-2026-11-30.md`): nenhuma chave errada, 15 correções de texto e fontes
+(ex.: Triton passou a chamar-se Dynamo-Triton em março de 2025).
+
+**v1 (22 nov 2026):**
 
 1. **Cobertura:** os temas seguem os objetivos dos 5 domínios e a pesquisa de cobertura em
    `loop-ai-academy/AI Track/2026-week2/planning/exam-coverage-research.md`. Há mais peso nos temas que os
@@ -79,8 +109,9 @@ As perguntas novas entram logo no simulado aleatório e nos treinos por domínio
 ficam como estão. Só corras `mocks` para os refazer antes de a turma os começar, porque mudam a
 composição de cada um e deixa de dar para comparar alunos.
 
-Para corrigir uma pergunta, mantém o `id` e a ordem das opções. Para a retirar, apaga-a do JSON:
-as tentativas antigas ignoram ids que já não existem.
+Para corrigir uma pergunta, mantém o `id` e a ordem das opções (as respostas guardadas são posições).
+**Nunca apagues uma pergunta do JSON**: a revisão de quem a respondeu perdia-a. Para a tirar dos exames novos,
+retira o banco inteiro com uma versão nova (ver acima). A auditoria de 30 nov à v1 está em `docs/v1-audit-2026-11-30.md`.
 
 ### Manutenção
 
@@ -88,7 +119,8 @@ as tentativas antigas ignoram ids que já não existem.
 python3 tools/bank_tools.py check     # esquema, contagens, viés de comprimento, posições
 python3 tools/bank_tools.py links     # testa todos os URLs das fontes
 python3 tools/bank_tools.py shuffle   # baralha as opções das perguntas novas
-python3 tools/bank_tools.py mocks     # refaz data/mocks.json (6 simulados disjuntos)
+python3 tools/bank_tools.py mocks     # refaz os Simulados 7-12 (v2); os 1-6 e Lacunas nunca mudam
+python3 tools/bank_tools.py similar   # perguntas v2 parecidas com uma da v1
 python3 tools/bank_tools.py apply fix.json   # aplica correções por id: {"sw-020": {"explanation": "..."}}
 ```
 
@@ -99,6 +131,15 @@ uv venv && uv pip install -r requirements-dev.txt
 SIM_ADMIN_TOKEN=teste .venv/bin/uvicorn app.main:app --reload    # http://127.0.0.1:8000
 .venv/bin/python -m pytest -q
 ```
+
+## Cópias de segurança
+
+Nenhuma tentativa se perde:
+
+- "apagar" no formador **esconde** a tentativa (`deleted_at`); a linha fica na base de dados.
+- `GET /api/admin/backup.db?token=...` descarrega uma cópia consistente da base inteira (também deixa uma cópia em `/data`).
+  Guardar em `backups/` (ignorado pelo git: tem nomes de alunos). Fazer antes de cada deploy.
+- `fly volumes snapshots create vol_r7yk0pd6ggndwogr` tira um snapshot do volume (a Fly também faz um por dia).
 
 ## Deploy (Fly.io)
 

@@ -48,6 +48,7 @@ async function home() {
       ${best[e.id] != null ? `<span class="done">Melhor: ${best[e.id]}%</span>` : ""}
     </button>`;
   const mocks = exams.filter((e) => e.kind === "mock");
+  const oldMocks = exams.filter((e) => e.kind === "mock-v1");
   const others = exams.filter((e) => e.kind === "random");
   const reviews = exams.filter((e) => e.kind === "review");
   const drills = exams.filter((e) => e.kind === "drill");
@@ -74,6 +75,11 @@ async function home() {
     <h2>Treino por domínio</h2>
     <p class="small muted">20 perguntas ao acaso de um só domínio, para atacar o teu ponto fraco.</p>
     <div class="grid">${drills.map(card).join("")}</div>
+    ${oldMocks.length ? `<h2>Simulados antigos (banco v1)</h2>
+    <p class="small muted">Os primeiros simulados, de 22 a 27 de novembro. A turma já viu estas perguntas muitas vezes,
+      por isso a nota aqui mede memória, não preparação: para saberes se estás pronto, usa os simulados de cima.
+      Ficam aqui para reveres as tentativas antigas e as perguntas que erraste.</p>
+    <div class="grid">${oldMocks.map(card).join("")}</div>` : ""}
     ${history.length ? `<h2>As minhas tentativas (neste browser)</h2>
       <table><tr><th>Data</th><th>Exame</th><th class="num">Nota</th><th></th></tr>
       ${history.slice().reverse().map((h) => `<tr><td>${new Date(h.at).toLocaleString("pt-PT")}</td><td>${esc(h.title)}</td>

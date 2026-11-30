@@ -15,16 +15,29 @@ def client(tmp_path, monkeypatch):
     return TestClient(app.main.app)
 
 
+def shown(q: dict) -> list[int]:
+    """The right answer as display positions of a question the API sent (options are shuffled per attempt)."""
+    import app.main
+    bank_q = app.main.BANK[q["id"]]
+    return sorted(q["options"].index(bank_q["options"][a]) for a in bank_q["answer"])
+
+
 def test_bank_and_mocks_are_consistent():
     bank = load_bank()
     all_mocks = load_mocks(bank)
+    from app.bank import is_v1
     mocks = [m for m in all_mocks if not m.get("themed")]
-    assert len(mocks) == 6
+    assert len(mocks) == 12
     for m in all_mocks:
         if m.get("themed"):
             assert len(m["question_ids"]) == len(set(m["question_ids"])) == 50
-    seen = [q for m in mocks for q in m["question_ids"]]
-    assert len(seen) == len(set(seen)), "mocks must not share questions"
+    v1 = [m for m in mocks if all(is_v1(bank[q]) for q in m["question_ids"])]
+    v2 = [m for m in mocks if not any(is_v1(bank[q]) for q in m["question_ids"])]
+    assert [m["id"] for m in v1] == [f"mock-{i}" for i in range(1, 7)]
+    assert [m["id"] for m in v2] == [f"mock-{i}" for i in range(7, 13)]
+    for group in (v1, v2):
+        seen = [q for m in group for q in m["question_ids"]]
+        assert len(seen) == len(set(seen)), "mocks of one bank must not share questions"
     for m in mocks:
         counts = {d: 0 for d in QUOTA_50}
         for q in m["question_ids"]:
@@ -36,9 +49,8 @@ def test_student_flow_hides_answers_then_grades(client):
     a = client.post("/api/attempts", json={"name": "Ana Silva", "exam_id": "mock-1"}).json()
     assert len(a["questions"]) == 50
     assert all("answer" not in q and "explanation" not in q for q in a["questions"])
-    import app.main
     q0, q1 = a["questions"][0], a["questions"][1]
-    answers = {q0["id"]: app.main.BANK[q0["id"]]["answer"], q1["id"]: [9]}
+    answers = {q0["id"]: shown(q0), q1["id"]: [9]}
     rv = client.post(f"/api/attempts/{a['attempt_id']}/submit", json={"answers": answers}).json()
     assert rv["correct"] == 1 and rv["total"] == 50 and rv["pct"] == 2
     assert sum(d["total"] for d in rv["domains"]) == 50
@@ -53,8 +65,7 @@ def test_select_two_is_all_or_nothing(client):
     import app.main
     a = client.post("/api/attempts", json={"name": "Rui", "exam_id": "mock-2"}).json()
     multi = next(q for q in a["questions"] if q["type"] == "multi")
-    right = app.main.BANK[multi["id"]]["answer"]
-    rv = client.post(f"/api/attempts/{a['attempt_id']}/submit", json={"answers": {multi["id"]: right[:1]}}).json()
+    rv = client.post(f"/api/attempts/{a['attempt_id']}/submit", json={"answers": {multi["id"]: shown(multi)[:1]}}).json()
     assert rv["correct"] == 0
 
 
@@ -71,6 +82,9 @@ def test_admin_needs_token_and_lists_who_missed(client):
     assert client.delete(f"/api/admin/attempts/{a['attempt_id']}").status_code == 401
     assert client.delete(f"/api/admin/attempts/{a['attempt_id']}", headers=h).status_code == 200
     assert client.get("/api/admin/attempts", headers=h).json()["attempts"] == []
+    import app.main
+    with app.main.db() as conn:  # hidden, never removed
+        assert conn.execute("SELECT deleted_at IS NOT NULL FROM attempts").fetchone()[0] == 1
 
 
 def test_random_and_drill_exams(client):
@@ -113,7 +127,7 @@ def test_erradas_keeps_only_questions_still_wrong(client):
     assert client.post("/api/attempts", json={"name": "Rita", "exam_id": "erradas"}).status_code == 409
     a = client.post("/api/attempts", json={"name": "Rita", "exam_id": "treino-tai"}).json()
     ids = [q["id"] for q in a["questions"]]
-    right = {q: app.main.BANK[q]["answer"] for q in ids[:5]}
+    right = {q["id"]: shown(q) for q in a["questions"][:5]}
     client.post(f"/api/attempts/{a['attempt_id']}/submit", json={"answers": right})
     # same student, different spacing and case
     assert client.get("/api/erradas", params={"name": " rita "}).json()["n"] == 15
@@ -121,7 +135,7 @@ def test_erradas_keeps_only_questions_still_wrong(client):
     assert sorted(q["id"] for q in e["questions"]) == sorted(ids[5:])
     assert e["time_limit_s"] == 15 * 72
     # fixing two of them in the review takes them off the list; other students are not affected
-    fixed = {q: app.main.BANK[q]["answer"] for q in ids[5:7]}
+    fixed = {q["id"]: shown(q) for q in e["questions"] if q["id"] in ids[5:7]}
     client.post(f"/api/attempts/{e['attempt_id']}/submit", json={"answers": fixed})
     assert client.get("/api/erradas", params={"name": "Rita"}).json()["n"] == 13
     assert client.get("/api/erradas", params={"name": "Outro"}).json()["n"] == 0
@@ -136,3 +150,68 @@ def test_backup_returns_every_attempt(client, tmp_path):
     (tmp_path / "copy.db").write_bytes(r.content)
     with sqlite3.connect(tmp_path / "copy.db") as conn:
         assert conn.execute("SELECT count(*) FROM attempts").fetchone()[0] == 1
+
+
+def test_options_are_shuffled_per_attempt_but_stored_as_original_indices(client):
+    import json
+    import sqlite3
+    import app.main
+    a = client.post("/api/attempts", json={"name": "Ana", "exam_id": "aleatorio"}).json()
+    q = a["questions"][0]
+    bank_q = app.main.BANK[q["id"]]
+    assert sorted(q["options"]) == sorted(bank_q["options"])
+    # reloading the attempt shows the same order
+    again = client.get(f"/api/attempts/{a['attempt_id']}").json()["questions"][0]
+    assert again["options"] == q["options"]
+    rv = client.post(f"/api/attempts/{a['attempt_id']}/submit", json={"answers": {q["id"]: shown(q)}}).json()
+    item = next(i for i in rv["questions"] if i["id"] == q["id"])
+    assert item["correct"] and item["options"] == q["options"] and item["chosen"] == item["answer"] == shown(q)
+    with sqlite3.connect(app.main.DB_PATH) as conn:
+        stored = json.loads(conn.execute("SELECT answers FROM attempts").fetchone()[0])
+    assert stored[q["id"]] == bank_q["answer"]
+
+
+def test_attempts_from_before_the_shuffle_review_exactly_as_before(client):
+    """Rows written before 30 Nov have no option_orders: bank order, original indices, same score."""
+    import json
+    import app.main
+    qids = next(m for m in app.main.MOCKS if m["id"] == "mock-1")["question_ids"]
+    answers = {qids[0]: app.main.BANK[qids[0]]["answer"], qids[1]: [3]}
+    with app.main.db() as conn:
+        conn.execute("INSERT INTO attempts (id, name, name_key, exam_id, exam_title, question_ids, time_limit_s,"
+                     " started_at, submitted_at, answers, correct, total) VALUES"
+                     " ('old', 'Ana', 'ana', 'mock-1', 'Simulado 1', ?, 3600, 1, 2, ?, 1, 50)",
+                     (json.dumps(qids), json.dumps(answers)))
+    rv = client.get("/api/attempts/old").json()["review"]
+    first = rv["questions"][0]
+    assert first["options"] == app.main.BANK[qids[0]]["options"] and first["chosen"] == app.main.BANK[qids[0]]["answer"]
+    assert rv["correct"] == 1 + sum(app.main.BANK[q]["answer"] == [3] for q in qids[1:2])
+
+
+def test_v1_is_retired_from_new_exams_but_kept(client):
+    import app.main
+    from app.bank import is_v1
+    assert any(is_v1(q) for q in app.main.BANK.values()), "v1 questions stay loaded for old attempts"
+    for exam_id in ["aleatorio", "treino-core", "treino-tai"]:
+        a = client.post("/api/attempts", json={"name": "Zé", "exam_id": exam_id}).json()
+        assert not any(is_v1(app.main.BANK[q["id"]]) for q in a["questions"])
+    kinds = {e["id"]: e["kind"] for e in client.get("/api/exams").json()["exams"]}
+    assert kinds["mock-1"] == "mock-v1" and kinds["mock-lacunas"] == "mock-v1"
+    assert client.post("/api/attempts", json={"name": "Zé", "exam_id": "mock-1"}).status_code == 200
+
+
+def test_old_database_gets_the_new_column_without_losing_rows(tmp_path, monkeypatch):
+    import importlib
+    import sqlite3
+    path = tmp_path / "old.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE attempts (id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL,"
+                     " exam_id TEXT NOT NULL, exam_title TEXT NOT NULL, question_ids TEXT NOT NULL,"
+                     " time_limit_s INTEGER NOT NULL, started_at REAL NOT NULL, submitted_at REAL, answers TEXT,"
+                     " correct INTEGER, total INTEGER NOT NULL)")
+        conn.execute("INSERT INTO attempts VALUES ('x', 'A', 'a', 'mock-1', 'S1', '[]', 1, 1, 2, '{}', 0, 0)")
+    monkeypatch.setenv("SIM_DB", str(path))
+    import app.main
+    importlib.reload(app.main)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT count(*), max(option_orders IS NULL) FROM attempts").fetchone() == (1, 1)

@@ -21,8 +21,8 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app.bank import (DOMAINS, TEMA_OF, TEMAS, exam_catalog, is_correct, load_bank, load_mocks, pick_questions,
-                      review_exam, study_of)
+from app.bank import (DOMAINS, TEMA_OF, TEMAS, by_domain, exam_catalog, is_correct, load_bank, load_mocks, new_order,
+                      pick_questions, review_exam, study_of)
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = ROOT / "static"
@@ -68,6 +68,14 @@ def init_db() -> None:
                 total INTEGER NOT NULL
             )"""
         )
+        # 30 Nov 2026: per-attempt option order (JSON {qid: order}). Added in place, so older rows keep NULL,
+        # which means the bank's own order: nothing about past attempts changes.
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(attempts)")}
+        if "option_orders" not in columns:
+            conn.execute("ALTER TABLE attempts ADD COLUMN option_orders TEXT")
+        # "apagar" in /formador hides an attempt (test runs, typos) but never removes the row
+        if "deleted_at" not in columns:
+            conn.execute("ALTER TABLE attempts ADD COLUMN deleted_at REAL")
 
 
 init_db()
@@ -84,13 +92,21 @@ class SubmitIn(BaseModel):
     answers: dict[str, list[int]]
 
 
-def public_question(qid: str) -> dict:
+def orders_of(row: sqlite3.Row) -> dict[str, list[int]]:
+    return json.loads(row["option_orders"] or "{}")
+
+
+def public_question(qid: str, order: list[int] | None = None) -> dict:
+    """The question as the student sees it: options in this attempt's order, no answer."""
     q = BANK[qid]
-    return {"id": qid, "domain": q["domain"], "type": q["type"], "question": q["question"], "options": q["options"]}
+    order = order or list(range(len(q["options"])))
+    return {"id": qid, "domain": q["domain"], "type": q["type"], "question": q["question"],
+            "options": [q["options"][i] for i in order]}
 
 
 def review(row: sqlite3.Row) -> dict:
     answers = json.loads(row["answers"] or "{}")
+    orders = orders_of(row)
     items, per_domain = [], {d: {"name": DOMAINS[d][0], "correct": 0, "total": 0} for d in DOMAINS}
     per_tema = {t: {"name": t, "correct": 0, "total": 0} for t in TEMAS}
     for qid in json.loads(row["question_ids"]):
@@ -104,8 +120,12 @@ def review(row: sqlite3.Row) -> dict:
         tema = TEMA_OF[q["topic"]]
         per_tema[tema]["total"] += 1
         per_tema[tema]["correct"] += ok
-        items.append({**public_question(qid), "domain_name": DOMAINS[q["domain"]][0], "topic": q["topic"],
-                      "tema": tema, "study": study_of(q), "chosen": chosen or [], "answer": q["answer"], "correct": ok,
+        # stored answers are original indices; show them in the order this student saw
+        order = orders.get(qid) or list(range(len(q["options"])))
+        shown = lambda idx: sorted(order.index(i) for i in idx if 0 <= i < len(order))  # noqa: E731
+        items.append({**public_question(qid, order), "domain_name": DOMAINS[q["domain"]][0], "topic": q["topic"],
+                      "tema": tema, "study": study_of(q), "chosen": shown(chosen or []), "answer": shown(q["answer"]),
+                      "correct": ok,
                       "explanation": q["explanation"], "source": q["source"]})
     total = len(items)
     correct = sum(i["correct"] for i in items)
@@ -133,6 +153,7 @@ def failed_questions(name_key: str) -> list[str]:
     """Questions this student got wrong the last time they saw them (getting one right takes it off the list)."""
     with db() as conn:
         rows = conn.execute("SELECT question_ids, answers FROM attempts WHERE name_key = ? AND submitted_at IS NOT NULL"
+                            " AND deleted_at IS NULL"
                             " ORDER BY submitted_at", (name_key,)).fetchall()
     last: dict[str, bool] = {}
     for r in rows:
@@ -154,10 +175,8 @@ def health():
 
 @app.get("/api/exams")
 def exams():
-    counts = {d: 0 for d in DOMAINS}
-    for q in BANK.values():
-        counts[q["domain"]] += 1
-    return {"exams": CATALOG, "bank": {"total": len(BANK), "domains": [
+    counts = {d: len(ids) for d, ids in by_domain(BANK).items()}  # active (v2) questions only
+    return {"exams": CATALOG, "bank": {"total": sum(counts.values()), "domains": [
         {"id": d, "name": n, "weight": w, "count": counts[d]} for d, (n, w) in DOMAINS.items()]}}
 
 
@@ -181,14 +200,17 @@ def start(body: StartIn):
     title, qids, limit = picked
     attempt_id = uuid.uuid4().hex
     now = time.time()
+    rng = random.Random()
+    orders = {q: new_order(BANK[q], rng) for q in qids}  # memorizing "it's option C" stops working
     with db() as conn:
         conn.execute(
             "INSERT INTO attempts (id, name, name_key, exam_id, exam_title, question_ids, time_limit_s, started_at,"
-            " total) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (attempt_id, name, name_key(name), body.exam_id, title, json.dumps(qids), limit, now, len(qids)),
+            " total, option_orders) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (attempt_id, name, name_key(name), body.exam_id, title, json.dumps(qids), limit, now, len(qids),
+             json.dumps(orders)),
         )
     return {"attempt_id": attempt_id, "exam_title": title, "time_limit_s": limit, "started_at": now,
-            "questions": [public_question(q) for q in qids]}
+            "questions": [public_question(q, orders[q]) for q in qids]}
 
 
 @app.get("/api/attempts/{attempt_id}")
@@ -198,7 +220,7 @@ def attempt(attempt_id: str):
         return {"submitted": True, "review": review(row)}
     return {"submitted": False, "attempt_id": row["id"], "name": row["name"], "exam_title": row["exam_title"],
             "time_limit_s": row["time_limit_s"], "started_at": row["started_at"], "now": time.time(),
-            "questions": [public_question(q) for q in json.loads(row["question_ids"])]}
+            "questions": [public_question(q, orders_of(row).get(q)) for q in json.loads(row["question_ids"])]}
 
 
 @app.post("/api/attempts/{attempt_id}/submit")
@@ -207,7 +229,13 @@ def submit(attempt_id: str, body: SubmitIn):
     if row["submitted_at"]:  # double click or a second tab: return the stored result
         return review(row)
     qids = set(json.loads(row["question_ids"]))
-    answers = {k: sorted(set(v)) for k, v in body.answers.items() if k in qids and v}
+    orders = orders_of(row)
+    # the browser sends display positions; store original option indices
+    answers = {}
+    for k, v in body.answers.items():
+        if k in qids and v and k in BANK:
+            order = orders.get(k) or list(range(len(BANK[k]["options"])))
+            answers[k] = sorted({order[i] if 0 <= i < len(order) else i for i in v})
     correct = sum(is_correct(BANK[q], answers.get(q)) for q in qids if q in BANK)
     with db() as conn:
         conn.execute("UPDATE attempts SET submitted_at = ?, answers = ?, correct = ? WHERE id = ?",
@@ -226,17 +254,22 @@ def require_admin(token: str | None) -> None:
 def admin_attempts(x_admin_token: str | None = Header(None)):
     require_admin(x_admin_token)
     with db() as conn:
-        rows = conn.execute("SELECT * FROM attempts ORDER BY started_at DESC").fetchall()
+        rows = conn.execute("SELECT * FROM attempts WHERE deleted_at IS NULL ORDER BY started_at").fetchall()
     out = []
+    seen: dict[str, set[str]] = {}  # per student: questions already answered in an earlier attempt
     for r in rows:
+        qids = json.loads(r["question_ids"])
+        before = seen.setdefault(r["name_key"], set())
         item = {"attempt_id": r["id"], "name": r["name"], "exam_id": r["exam_id"], "exam_title": r["exam_title"],
-                "started_at": r["started_at"], "submitted_at": r["submitted_at"], "total": r["total"]}
+                "started_at": r["started_at"], "submitted_at": r["submitted_at"], "total": r["total"],
+                "seen_before_pct": round(100 * sum(q in before for q in qids) / len(qids)) if qids else 0}
         if r["submitted_at"]:
             rv = review(r)
             item.update(correct=rv["correct"], pct=rv["pct"], duration_s=rv["duration_s"], late=rv["late"],
                         domains={d["id"]: [d["correct"], d["total"]] for d in rv["domains"]})
+            before.update(qids)
         out.append(item)
-    return {"attempts": out}
+    return {"attempts": out[::-1]}
 
 
 @app.get("/api/admin/attempts/{attempt_id}")
@@ -250,11 +283,11 @@ def admin_attempt(attempt_id: str, x_admin_token: str | None = Header(None)):
 
 @app.delete("/api/admin/attempts/{attempt_id}")
 def admin_delete(attempt_id: str, x_admin_token: str | None = Header(None)):
-    """For test runs and typos in names."""
+    """For test runs and typos in names. Hides the attempt everywhere; the row stays in the database."""
     require_admin(x_admin_token)
     get_row(attempt_id)
     with db() as conn:
-        conn.execute("DELETE FROM attempts WHERE id = ?", (attempt_id,))
+        conn.execute("UPDATE attempts SET deleted_at = ? WHERE id = ?", (time.time(), attempt_id))
     return {"deleted": attempt_id}
 
 
@@ -262,7 +295,7 @@ def admin_delete(attempt_id: str, x_admin_token: str | None = Header(None)):
 def admin_questions(x_admin_token: str | None = Header(None), exam_id: str | None = Query(None)):
     """Per-question stats over submitted attempts: how many missed it, and who."""
     require_admin(x_admin_token)
-    sql, args = "SELECT * FROM attempts WHERE submitted_at IS NOT NULL", ()
+    sql, args = "SELECT * FROM attempts WHERE submitted_at IS NOT NULL AND deleted_at IS NULL", ()
     if exam_id:
         sql, args = sql + " AND exam_id = ?", (exam_id,)
     with db() as conn:
@@ -304,7 +337,7 @@ def admin_backup(token: str = Query(...)):
 def admin_export(token: str = Query(...)):
     require_admin(token)
     with db() as conn:
-        rows = conn.execute("SELECT * FROM attempts WHERE submitted_at IS NOT NULL ORDER BY started_at").fetchall()
+        rows = conn.execute("SELECT * FROM attempts WHERE submitted_at IS NOT NULL AND deleted_at IS NULL ORDER BY started_at").fetchall()
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["nome", "exame", "inicio_utc", "certas", "total", "pct", "duracao_min"] + list(DOMAINS))

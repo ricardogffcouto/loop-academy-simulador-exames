@@ -112,6 +112,16 @@ def study_of(q: dict) -> list[str]:
     """Material labels for a question: its own "study" list, or its topic's default."""
     return [MATERIAIS[k] for k in q.get("study") or TOPIC_STUDY[q["topic"]]]
 
+# Bank versions. v1 (ids 001-200, 22-25 Nov) was memorized by the class, so it was retired on 30 Nov 2026:
+# retired questions never enter a new exam, but stay loaded forever so every old attempt, review and
+# "As que erraste" keeps working. v2 ids start at 201.
+V2_FIRST_ID = 201
+
+
+def is_v1(q: dict) -> bool:
+    return int(q["id"].rsplit("-", 1)[1]) < V2_FIRST_ID
+
+
 # "As que erraste": up to 50 questions at the real exam's pace (72 s each).
 REVIEW_MAX = 50
 REVIEW_S_PER_Q = 72
@@ -179,9 +189,11 @@ def load_mocks(bank: dict[str, dict]) -> list[dict]:
 
 
 def by_domain(bank: dict[str, dict]) -> dict[str, list[str]]:
+    """Active (v2) question ids per domain: the only pool new random mocks and drills draw from."""
     groups: dict[str, list[str]] = {d: [] for d in DOMAINS}
     for qid, q in bank.items():
-        groups[q["domain"]].append(qid)
+        if not is_v1(q):
+            groups[q["domain"]].append(qid)
     return groups
 
 
@@ -201,8 +213,10 @@ def drill_exam(bank: dict[str, dict], domain: str, rng: random.Random) -> list[s
 
 def exam_catalog(bank: dict[str, dict], mocks: list[dict]) -> list[dict]:
     """Every exam a student can start: the fixed mocks, a random mock and one drill per domain."""
+    # Mocks made only of retired v1 questions stay startable (and every old attempt reviewable), listed apart.
     exams = [
-        {"id": m["id"], "title": m["title"], "kind": "mock", "n": len(m["question_ids"]), "minutes": EXAM_MINUTES}
+        {"id": m["id"], "title": m["title"], "kind": "mock-v1" if all(is_v1(bank[q]) for q in m["question_ids"]) else "mock",
+         "n": len(m["question_ids"]), "minutes": EXAM_MINUTES}
         for m in mocks
     ]
     exams.append({"id": "erradas", "title": "As que erraste", "kind": "review", "n": REVIEW_MAX,
@@ -234,6 +248,14 @@ def review_exam(failed: list[str], rng: random.Random) -> tuple[str, list[str], 
     """The student's currently-failed questions, shuffled, capped at REVIEW_MAX."""
     ids = rng.sample(failed, min(REVIEW_MAX, len(failed)))
     return "As que erraste", ids, len(ids) * REVIEW_S_PER_Q
+
+
+def new_order(q: dict, rng: random.Random) -> list[int]:
+    """A fresh option order for one attempt: display position i shows original option order[i].
+    Answers are always stored as original indices, so the bank and old attempts never depend on it."""
+    order = list(range(len(q["options"])))
+    rng.shuffle(order)
+    return order
 
 
 def is_correct(q: dict, chosen: list[int] | None) -> bool:
