@@ -289,6 +289,17 @@ def admin_questions(x_admin_token: str | None = Header(None), exam_id: str | Non
     return {"questions": items}
 
 
+@app.get("/api/admin/backup.db")
+def admin_backup(token: str = Query(...)):
+    """A consistent copy of the whole database (every attempt and answer), taken while the app keeps running."""
+    require_admin(token)
+    path = Path(DB_PATH).with_name(f"backup-{int(time.time())}.db")
+    with db() as conn, sqlite3.connect(path) as out:
+        conn.backup(out)
+    return FileResponse(path, media_type="application/vnd.sqlite3",
+                        filename=f"simulados-{time.strftime('%Y%m%d-%H%M', time.gmtime())}.db")
+
+
 @app.get("/api/admin/export.csv", response_class=PlainTextResponse)
 def admin_export(token: str = Query(...)):
     require_admin(token)

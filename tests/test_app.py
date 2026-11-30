@@ -125,3 +125,14 @@ def test_erradas_keeps_only_questions_still_wrong(client):
     client.post(f"/api/attempts/{e['attempt_id']}/submit", json={"answers": fixed})
     assert client.get("/api/erradas", params={"name": "Rita"}).json()["n"] == 13
     assert client.get("/api/erradas", params={"name": "Outro"}).json()["n"] == 0
+
+
+def test_backup_returns_every_attempt(client, tmp_path):
+    import sqlite3
+    client.post("/api/attempts", json={"name": "Ana", "exam_id": "mock-1"})
+    assert client.get("/api/admin/backup.db?token=errado").status_code == 401
+    r = client.get("/api/admin/backup.db?token=segredo")
+    assert r.status_code == 200
+    (tmp_path / "copy.db").write_bytes(r.content)
+    with sqlite3.connect(tmp_path / "copy.db") as conn:
+        assert conn.execute("SELECT count(*) FROM attempts").fetchone()[0] == 1
