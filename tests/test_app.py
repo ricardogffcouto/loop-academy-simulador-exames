@@ -28,14 +28,15 @@ def test_bank_and_mocks_are_consistent():
     all_mocks = load_mocks(bank)
     from app.bank import is_v1
     mocks = [m for m in all_mocks if not m.get("themed")]
-    assert len(mocks) == 12
+    assert len(mocks) == 18
     for m in all_mocks:
         if m.get("themed"):
             assert len(m["question_ids"]) == len(set(m["question_ids"])) == 50
     v1 = [m for m in mocks if all(is_v1(bank[q]) for q in m["question_ids"])]
     v2 = [m for m in mocks if not any(is_v1(bank[q]) for q in m["question_ids"])]
     assert [m["id"] for m in v1] == [f"mock-{i}" for i in range(1, 7)]
-    assert [m["id"] for m in v2] == [f"mock-{i}" for i in range(7, 13)]
+    # 7-12 from the 30 Nov bank, 13-18 only from the 4 Dec batch: no question shared across all twelve
+    assert [m["id"] for m in v2] == [f"mock-{i}" for i in range(7, 19)]
     for group in (v1, v2):
         seen = [q for m in group for q in m["question_ids"]]
         assert len(seen) == len(set(seen)), "mocks of one bank must not share questions"
@@ -227,7 +228,7 @@ def test_retired_questions_leave_new_exams_and_erradas_but_still_review(client):
         a = client.post("/api/attempts", json={"name": "Rui", "exam_id": exam_id}).json()
         assert all(is_active(app.main.BANK[q["id"]]) for q in a["questions"])
     for m in app.main.MOCKS:
-        if m["id"] in {f"mock-{i}" for i in range(7, 13)}:
+        if m["id"] in {f"mock-{i}" for i in range(7, 19)}:
             assert all(is_active(app.main.BANK[q]) for q in m["question_ids"])
     # an old attempt that had a retired question still reviews it, but "As que erraste" drops it
     qid = retired[0]["id"]
@@ -282,7 +283,7 @@ def test_unseen_mock_never_repeats_a_question(client):
         counts[q["domain"]] = counts.get(q["domain"], 0) + 1
     assert counts == QUOTA_50
     seen = set(ids)
-    for _ in range(8):  # keep going until the bank runs dry: never a repeat
+    for _ in range(len(app.main.BANK) // 50):  # keep going until the bank runs dry: never a repeat
         r = client.post("/api/attempts", json={"name": "tiago", "exam_id": "inedito"})
         if r.status_code == 409:
             break

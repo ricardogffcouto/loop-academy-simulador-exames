@@ -4,6 +4,7 @@
     python3 tools/bank_tools.py apply FIX.json   # merge per-question overrides into the bank files
     python3 tools/bank_tools.py shuffle          # shuffle option order of NEW questions only (marks them "shuffled")
     python3 tools/bank_tools.py mocks            # rebuild the v2 mocks (Simulado 7-12): 6 disjoint mocks of 50, exam split
+    python3 tools/bank_tools.py mocks-new F.json ...  # 6 more mocks from only these bank files, after the last mock
     python3 tools/bank_tools.py links            # check that every source URL answers
     python3 tools/bank_tools.py similar          # v2 questions that look like a v1 question (memorized answers carry over)
 """
@@ -103,10 +104,31 @@ def shuffle() -> None:
 
 
 def mocks() -> None:
-    """Deal each domain's questions round-robin over the mocks, sorted by topic, so every mock
-    gets the same domain split, a spread of topics and a similar number of select-two items."""
+    """Rebuild Simulados 7-12 from all active questions."""
     bank = {qid: q for qid, q in load_bank().items() if is_active(q)}
-    rng = random.Random("mocks-v2")
+    write_mocks(bank, FIRST_V2_MOCK, random.Random("mocks-v2"))
+
+
+def mocks_new(file_names: list[str]) -> None:
+    """Build 6 more mocks only from the questions in the given bank files (e.g. a new batch nobody has seen),
+    numbered after the last mock. Every existing mock stays exactly as it is."""
+    names = set(file_names)
+    unknown = names - {p.name for p in files()}
+    if unknown:
+        raise SystemExit(f"unknown bank files: {sorted(unknown)}")
+    batch = {q["id"] for p in files() if p.name in names for q in json.loads(p.read_text())["questions"]}
+    bank = {qid: q for qid, q in load_bank().items() if qid in batch and is_active(q)}
+    existing = json.loads(MOCKS_FILE.read_text())["mocks"]
+    used = {qid for m in existing for qid in m["question_ids"]}
+    if used & bank.keys():
+        raise SystemExit(f"already in a mock: {sorted(used & bank.keys())[:10]}")
+    first = max(int(n) for m in existing if (n := m["id"].split("-")[1]).isdigit()) + 1
+    write_mocks(bank, first, random.Random(f"mocks-{first}"))
+
+
+def write_mocks(bank: dict[str, dict], first: int, rng: random.Random) -> None:
+    """Deal each domain's questions round-robin over N_MOCKS mocks numbered from `first`, sorted by topic, so
+    every mock gets the same domain split, a spread of topics and a similar number of select-two items."""
     decks: list[list[str]] = [[] for _ in range(N_MOCKS)]
     multi_count = [0] * N_MOCKS
     for d, quota in QUOTA_50.items():
@@ -127,13 +149,19 @@ def mocks() -> None:
             decks[m].append(q["id"])
             taken[m] += 1
     out = []
-    for i, ids in enumerate(decks, FIRST_V2_MOCK):
+    for i, ids in enumerate(decks, first):
         rng.shuffle(ids)
         out.append({"id": f"mock-{i}", "title": f"Simulado {i}", "question_ids": ids})
-    # Keep every mock that isn't a v2 mock exactly as it is: v1 mocks (old attempts) and themed ones.
-    v2_ids = {m["id"] for m in out}
-    kept = [m for m in json.loads(MOCKS_FILE.read_text())["mocks"] if m["id"] not in v2_ids] if MOCKS_FILE.exists() else []
-    MOCKS_FILE.write_text(json.dumps({"mocks": kept + out}, indent=1) + "\n")
+    # Keep every other mock exactly as it is (v1 mocks for old attempts, themed ones, other batches); a rebuilt
+    # mock keeps its place in the list, a new one goes at the end.
+    all_mocks = json.loads(MOCKS_FILE.read_text())["mocks"] if MOCKS_FILE.exists() else []
+    index = {m["id"]: i for i, m in enumerate(all_mocks)}
+    for m in out:
+        if m["id"] in index:
+            all_mocks[index[m["id"]]] = m
+        else:
+            all_mocks.append(m)
+    MOCKS_FILE.write_text(json.dumps({"mocks": all_mocks}, indent=1) + "\n")
     for m in out:
         dom = collections.Counter(bank[q]["domain"] for q in m["question_ids"])
         multi = sum(bank[q]["type"] == "multi" for q in m["question_ids"])
@@ -189,5 +217,9 @@ def similar() -> None:
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "check"
-    {"check": check, "shuffle": shuffle, "mocks": mocks, "links": links, "similar": similar}.get(cmd, lambda: apply(sys.argv[2]))() \
-        if cmd != "apply" else apply(sys.argv[2])
+    if cmd == "apply":
+        apply(sys.argv[2])
+    elif cmd == "mocks-new":
+        mocks_new(sys.argv[2:])
+    else:
+        {"check": check, "shuffle": shuffle, "mocks": mocks, "links": links, "similar": similar}[cmd]()

@@ -13,6 +13,7 @@ perguntas cada aluno errou.
 | Exame | Perguntas | Tempo | Para quê |
 |---|---|---|---|
 | Simulado 7 a 12 | 50 | 60 min | Banco v2 (refeitos a 30 nov, depois da retirada por profundidade, ver abaixo). Fixos e disjuntos. Todos os alunos fazem as mesmas perguntas, por isso dá para comparar. |
+| Simulado 13 a 18 | 50 | 60 min | Só com o lote de 4 dez (300 perguntas que ninguém viu, ver abaixo). Fixos e disjuntos entre si e dos 7–12. |
 | Simulado aleatório | 50 | 60 min | Sorteado das perguntas ativas com a distribuição do exame, para repetir. |
 | Simulado aleatório · só perguntas novas | até 50 | 72 s/pergunta | Como o aleatório, mas só com perguntas que nunca saíram a este nome, em nenhuma tentativa. Um domínio sem perguntas novas suficientes dá as que tem. Conta para o "Pronto" do formador. |
 | Treino por domínio | 20 | 24 min | Atacar um domínio fraco (só banco v2). |
@@ -69,6 +70,23 @@ Triton e comandos de produtos. Isso estava a fazer a turma estudar o que não sa
 - Replay das 57 tentativas da cópia de segurança com o código antigo e o novo: notas, respostas e "late" iguais.
 O estado do banco antes da v2 está no tag git `bank-v1`.
 
+### Lote de 4 dez 2026: 300 perguntas ao nível do exame
+
+300 perguntas novas (`v2-core-d`, `v2-sw-c`, `v2-exp-c`, `v2-da-c`, `v2-tai-b`; ids `core-317`…, `sw-319`…, `exp-281`…,
+`da-255`…, `tai-231`…), nos pesos do exame (90/72/66/42/30), com os Simulados 13–18 feitos só com elas.
+
+- **Profundidade.** Os relatos de quem passou (DolbyUUU, Wellstsai ago 2026, fórum NVIDIA) dizem perguntas concetuais e
+  de cenário, sem código. Por isso: nenhuma pergunta depende de saber o nome exato de uma função, argumento, string de
+  API ou flag; a stack NVIDIA fica em "que ferramenta, e porquê"; contas só as simples (bytes por parâmetro, F1, win rate).
+- **Ângulo novo.** A v1 já tinha quase todas as definições básicas, por isso o lote pergunta os mesmos conceitos como
+  cenário, diagnóstico ou contraste. `similar` marca 7: 5 com resposta diferente da v1, e sw-358/sw-360 são falsos
+  positivos ("About 16 GB" vs "About 94 GB" só partilham "about").
+- **Temas que faltavam**, tirados da checklist do Wellstsai e dos objetivos oficiais: Base Command, DGX Cloud, Container
+  Toolkit, Riva, Dynamo, layer norm, GELU, SVM, VAE, CBOW, LSTM, SteerLM, HHH, alignment tax, equal opportunity,
+  regra dos 4/5, OWASP (output handling, system prompt leakage), NIST Govern e riscos 600-1.
+- Viés de comprimento corrigido (a certa é a mais longa em 36 de 249 singles, 14%), 17% "select two", 507 URLs a dar 200.
+- `bank_tools.py mocks-new <ficheiros>` faz os 6 simulados seguintes só com esses ficheiros e não toca nos outros.
+
 **Opções baralhadas em cada tentativa.** Cada tentativa guarda a sua ordem das opções (`option_orders`), e as respostas
 ficam sempre guardadas como índices da ordem do banco. "É a C" deixa de funcionar, e as tentativas antigas (sem ordem
 guardada) mostram-se exatamente como antes.
@@ -76,7 +94,7 @@ guardada) mostram-se exatamente como antes.
 **"Já vistas".** A página do formador mostra, por tentativa, a % de perguntas que o aluno já tinha respondido antes.
 "Pronto" só conta simulados com até 20% de perguntas já vistas.
 
-725 perguntas originais em `data/bank/*.json`: 327 da v1 (retirada, ver abaixo) e 398 da v2, das quais 351 ativas alimentam os exames novos. A v1 foi escrita a partir dos objetivos oficiais e das leituras
+1025 perguntas originais em `data/bank/*.json`: 327 da v1 (retirada, ver abaixo) e 698 da v2, das quais 651 ativas alimentam os exames novos. A v1 foi escrita a partir dos objetivos oficiais e das leituras
 recomendadas na página da certificação (nov. 2026). Não são perguntas do exame real: essas não se podem
 publicar, e os sites de "dumps" violam as regras da NVIDIA.
 
